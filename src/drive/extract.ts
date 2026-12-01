@@ -55,6 +55,14 @@ const MIME = {
 } as const;
 
 /**
+ * text/* mimes that are never read. text/xml on client drives is almost all
+ * machine sidecars (XMP metadata beside photos and layouts: 21k of the 52k
+ * readable files across 31 client drives), so reading it spends a model call
+ * per file for no insight. application/xml is not text/* and was never read.
+ */
+const SKIPPED_TEXT_MIMES: ReadonlySet<string> = new Set(['text/xml']);
+
+/**
  * True for the mimes extractText downloads (its PDF, DOCX, PPTX and text/*
  * branches) rather than reading through a Google API. Only these files carry
  * an md5Checksum, so only these can be compared before the download.
@@ -64,7 +72,7 @@ export function isDownloadedMime(mimeType: string): boolean {
     mimeType === MIME.PDF ||
     mimeType === MIME.DOCX ||
     mimeType === MIME.PPTX ||
-    mimeType.startsWith('text/')
+    (mimeType.startsWith('text/') && !SKIPPED_TEXT_MIMES.has(mimeType))
   );
 }
 
@@ -251,6 +259,9 @@ export function predictExtractionSkip(file: TraversedFile): ExtractionSkip | nul
     }
 
     default:
+      if (SKIPPED_TEXT_MIMES.has(effective.mimeType)) {
+        return { kind: 'skip', reason: 'unsupported_mime', detail: effective.mimeType };
+      }
       if (effective.mimeType.startsWith('text/')) {
         const tooLarge = tooLargeForBinaryDownload(effective);
         if (tooLarge) return tooLarge;
