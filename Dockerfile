@@ -37,6 +37,10 @@ RUN npm ci --omit=dev && npm cache clean --force
 # Generated Prisma client (engine + types) from the builder.
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
+# gub-schemas is a devDependency (it carries the Prisma schema) and the runtime
+# `npm ci --omit=dev` has no GitHub Packages token, but the casting code imports
+# runtime values from it (role/source vocab, limits). Copy the builder's copy.
+COPY --from=builder /app/node_modules/@anomaly-technology/gub-schemas ./node_modules/@anomaly-technology/gub-schemas
 COPY --from=builder /app/dist ./dist
 
 USER node
