@@ -221,6 +221,12 @@ const EnvSchema = z.object({
   GCP_PROJECT_ID: z.string().optional(),
   GCP_REGION: z.string().optional(),
   DRIVE_SYNC_JOB_NAME: z.string().optional(),
+
+  // ── Knowledge corpora (UB D49, mode=index-knowledge) ─────────────────────
+  // JSON array of { source, driveId, folders: { <folderId>: <office name> |
+  // null }, excludeIds? } — see knowledge/corpus.ts. Ids only, never names:
+  // this repository is public. Unset, index-knowledge has nothing to index.
+  KNOWLEDGE_CORPORA: z.string().optional(),
 });
 
 export type Config = z.infer<typeof EnvSchema>;

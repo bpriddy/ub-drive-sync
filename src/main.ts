@@ -29,6 +29,9 @@
  *     --account-name X [--confirm]                 detect + merge duplicate
  *     [--min-confidence 0..1]                      campaigns. No --confirm =
  *                                                  dry-run.)
+ *   index-knowledge          → indexKnowledge (index one knowledge corpus
+ *     --source X [--confirm]    into UB's knowledge tables, D49. No
+ *                               --confirm = dry-run counts, no cost.)
  *   clear-account            → clearAccountComplete (operator gcloud; COMPLETE
  *     --account-name X [--confirm]                   per-account nuke for a
  *                                                    clean re-bootstrap. No
@@ -63,6 +66,7 @@ import { clearAccountComplete } from './drive/clear-account';
 import { resolveIdeaTarget, runIdeaExtraction } from './drive/idea-runner';
 import { derivePiecesForAccount } from './drive/piece-derive';
 import { drainCountsFor, exitCodeFor } from './exit-code';
+import { indexKnowledge } from './knowledge/run';
 
 type Mode =
   | 'poll'
@@ -78,7 +82,8 @@ type Mode =
   | 'extract-ideas'
   | 'derive-pieces'
   | 'seed-edit-stats'
-  | 'refresh-snapshots';
+  | 'refresh-snapshots'
+  | 'index-knowledge';
 
 const ALL_MODES: readonly Mode[] = [
   'poll',
@@ -95,6 +100,7 @@ const ALL_MODES: readonly Mode[] = [
   'derive-pieces',
   'seed-edit-stats',
   'refresh-snapshots',
+  'index-knowledge',
 ];
 
 interface ParsedArgs {
@@ -115,6 +121,8 @@ interface ParsedArgs {
   /** extract-ideas targeting. */
   campaignName?: string;
   folderId?: string;
+  /** index-knowledge: the corpus key. */
+  source?: string;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -286,6 +294,21 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
   }
 
+  if (mode === 'index-knowledge') {
+    // --source X   (the corpus key in KNOWLEDGE_CORPORA, required)
+    // --confirm    (index; absent = dry-run counts, nothing extracted or written)
+    for (let i = 1; i < positional.length; i++) {
+      const arg = positional[i]!;
+      if (arg.startsWith('--source=')) out.source = arg.slice('--source='.length);
+      else if (arg === '--source') {
+        out.source = positional[i + 1];
+        i++;
+      } else if (arg === '--confirm') out.confirm = true;
+      else throw new Error(`mode=index-knowledge does not take "${arg}"`);
+    }
+    if (!out.source) throw new Error('mode=index-knowledge requires --source <corpus key>');
+  }
+
   if (mode === 'refresh-snapshots') {
     // [--account-id X]  (absent = every account with a drive_folder_id)
     // --confirm         (write rows; absent = dry-run counts)
@@ -374,6 +397,16 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
     case 'seed-edit-stats': {
       const result = await seedEditStats({
         ...(args.accountId ? { accountId: args.accountId } : {}),
+      });
+      return result as unknown as Record<string, unknown>;
+    }
+
+    case 'index-knowledge': {
+      // Orthogonal to sync state — no reapStaleSyncs(). Writes only the
+      // knowledge tables and its own sync_runs row, and only with --confirm.
+      const result = await indexKnowledge({
+        source: args.source!,
+        confirm: args.confirm === true,
       });
       return result as unknown as Record<string, unknown>;
     }
