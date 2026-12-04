@@ -697,3 +697,37 @@ describe('proxy metrics (counts, never precision or recall)', () => {
     });
   });
 });
+
+describe('job numbers the catalog does not know', () => {
+  const job = { pieceId: null, jobNumber: 'NOCAMPAIGN1' } as const;
+
+  it('the project names the campaign its rows name, whichever row comes first', () => {
+    const rows = [
+      t3('copywriter', job),
+      t1({ ...job, campaignId: CAMPAIGN }),
+      t2({ ...job, campaignId: CAMPAIGN }),
+    ];
+    for (const order of [rows, [...rows].reverse()]) {
+      const c = find(fuse(baseInput(order)), STAFF_A, 'copywriter') as FusedClaim;
+      expect(c.row.jobNumber).toBe('NOCAMPAIGN1');
+      expect(c.row.campaignId).toBe(CAMPAIGN);
+    }
+  });
+
+  it('rows naming two campaigns: the majority wins, the smaller id on a tie', () => {
+    const tie = [
+      t3('copywriter', { ...job, campaignId: CAMPAIGN_LOST }),
+      t1({ ...job, campaignId: CAMPAIGN }),
+    ];
+    const smaller = CAMPAIGN < CAMPAIGN_LOST ? CAMPAIGN : CAMPAIGN_LOST;
+    for (const order of [tie, [...tie].reverse()]) {
+      expect(
+        (find(fuse(baseInput(order)), STAFF_A, 'copywriter') as FusedClaim).row.campaignId,
+      ).toBe(smaller);
+    }
+    const majority = [...tie, t2({ ...job, campaignId: CAMPAIGN_LOST })];
+    expect(
+      (find(fuse(baseInput(majority)), STAFF_A, 'copywriter') as FusedClaim).row.campaignId,
+    ).toBe(CAMPAIGN_LOST);
+  });
+});
