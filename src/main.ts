@@ -56,7 +56,7 @@ import {
 } from './drive/runner';
 import { processBackfillQueue } from './drive/backfill-queue';
 import { DRIVE_SYNC_SYSTEM_STAFF_ID } from './drive/heal';
-import { seedEditStats } from './forward/seed';
+import { parseSeedEditStatsArgs, seedEditStats } from './forward/seed';
 import { parseRefreshSnapshotsArgs, refreshFileSnapshots } from './drive/snapshot-refresh';
 import { runCampaignMerge } from './drive/campaign-merge';
 import { clearAccountComplete } from './drive/clear-account';
@@ -284,6 +284,12 @@ function parseArgs(argv: string[]): ParsedArgs {
     if (!out.accountId && !out.accountName) {
       throw new Error('mode=derive-pieces requires --account-name <fragment> (or --account-id)');
     }
+  }
+
+  if (mode === 'seed-edit-stats') {
+    // [--account-id X]  (absent = every account with a drive_folder_id)
+    const parsed = parseSeedEditStatsArgs(positional.slice(1));
+    if (parsed.accountId) out.accountId = parsed.accountId;
   }
 
   if (mode === 'refresh-snapshots') {
