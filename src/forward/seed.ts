@@ -18,6 +18,28 @@ import { resolveActors } from './people';
 import crypto from 'node:crypto';
 import { writeRunEditStats } from './stats';
 
+/**
+ * The mode's arguments, `[--account-id X | --account-id=X]`. Strict, like
+ * refresh-snapshots: before this parser the flag was silently dropped and the
+ * mode seeded EVERY account, and seed windows are additive (each one is a new
+ * synthetic run), so a repeated or parallel run multiplies the tallies.
+ */
+export function parseSeedEditStatsArgs(args: readonly string[]): { accountId?: string } {
+  const out: { accountId?: string } = {};
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    let value: string | undefined;
+    if (arg.startsWith('--account-id=')) value = arg.slice('--account-id='.length);
+    else if (arg === '--account-id') value = args[++i];
+    else throw new Error(`mode=seed-edit-stats: unknown argument ${arg}`);
+    if (!value || value.startsWith('--')) {
+      throw new Error('mode=seed-edit-stats: --account-id needs a value');
+    }
+    out.accountId = value;
+  }
+  return out;
+}
+
 export interface SeedEditStatsResult {
   accounts: number;
   windows: number;
