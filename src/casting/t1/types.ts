@@ -21,7 +21,7 @@ export { EVIDENCE_QUOTE_MAX_CHARS, EVIDENCE_SOURCES, PERSON_KINDS, WITHHELD_REAS
 export type { EvidenceSource, PersonKind, WithheldReason };
 
 /** Written into `extractor_version`. A change of derivation rules bumps it (new rows, old rows purgeable). */
-export const T1_EXTRACTOR_VERSION = 't1-metadata-v2';
+export const T1_EXTRACTOR_VERSION = 't1-metadata-v3';
 /** `sync_runs.source` of an apply run. [VERIFY: no CHECK on sync_runs.source in the GUB migrations read.] */
 export const T1_SYNC_SOURCE = 'casting_t1';
 

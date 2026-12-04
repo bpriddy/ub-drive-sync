@@ -77,9 +77,39 @@ export function normaliseSegment(segment: string): string {
 const YEAR_ONLY =
   /^(?:fy\s?)?(?:(?:19|20)\d{2}|\d{2})(?:\s*[-–—/]\s*(?:fy\s?)?(?:(?:19|20)\d{2}|\d{2}))?$/;
 
+/** A period word: a year, a half, a quarter, a fiscal year ("2024/2025" splits into two years). */
+const PERIOD_TOKEN = /^(?:(?:19|20)\d{2}|h[12]|q[1-4]|fy|fy\s?\d{2}(?:\d{2})?)$/;
+/** Words that, next to a period, still only group projects ("2024 projects", "h2 2024 archive"). */
+const PERIOD_CONTAINER_WORDS: ReadonlySet<string> = new Set([
+  'projects',
+  'project',
+  'jobs',
+  'archive',
+  'archives',
+  'work',
+]);
+
+/**
+ * A folder that groups projects by period: "2024 Projects", "H2 2024", "2022/2023 Projects",
+ * "Q3 2023". Every word is a period word or a grouping word and at least one is a period
+ * word, so "2025 Brand" or "Holiday '24" stay projects. Found on a client drive whose
+ * projects sit one level below such folders: without this rung each period folder became
+ * one "project" holding a year of unrelated work.
+ */
+export function isPeriodContainer(normalised: string): boolean {
+  const words = normalised.split(/[\s/&,+–—-]+/).filter((w) => w.length > 0);
+  if (words.length === 0) return false;
+  let periods = 0;
+  for (const w of words) {
+    if (PERIOD_TOKEN.test(w)) periods++;
+    else if (!PERIOD_CONTAINER_WORDS.has(w)) return false;
+  }
+  return periods > 0;
+}
+
 function isContainer(segment: string, containers: ReadonlySet<string>): boolean {
   const n = normaliseSegment(segment);
-  return n.length === 0 || YEAR_ONLY.test(n) || containers.has(n);
+  return n.length === 0 || YEAR_ONLY.test(n) || containers.has(n) || isPeriodContainer(n);
 }
 
 export interface ContextOptions {

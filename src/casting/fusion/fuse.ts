@@ -40,7 +40,7 @@ import {
 import { assertExperienceInvariants } from './invariants';
 import { addDays, deriveClaimPeriod, envelope, campaignPeriod, periodsOverlap } from './period';
 import { keepNewestLoadPerFile } from './newest-load';
-import { createProjectResolver, type ProjectRef } from './project';
+import { createProjectResolver, nameKeysByFile, type ProjectRef } from './project';
 import { scoreClaim, type ScoreRow } from './score';
 import { supersedeByVersion } from './supersede';
 import type {
@@ -156,6 +156,39 @@ interface Pending {
   reason: WithheldReason | null;
 }
 
+/**
+ * A job number the catalog does not know is keyed by the job alone, so its rows may name
+ * different campaigns (or none). The project takes the campaign most of its rows name, the
+ * smallest id on a tie, never the first row's: row order follows evidence ids, which change
+ * whenever a tier is re-extracted, and a project must not lose its campaign to a re-run.
+ */
+function settleJobCampaigns(
+  projects: Map<string, { ref: ProjectRef }>,
+  rows: readonly FusionEvidence[],
+  refs: readonly ProjectRef[],
+): void {
+  const votes = new Map<string, Map<string, { n: number; ref: ProjectRef }>>();
+  refs.forEach((ref, i) => {
+    if (ref.key === null || ref.pieceId !== null || ref.jobNumber === null) return;
+    if (ref.campaign === null || (rows[i] as FusionEvidence).accountId !== ref.campaign.accountId)
+      return;
+    let v = votes.get(ref.key);
+    if (v === undefined) votes.set(ref.key, (v = new Map()));
+    const e = v.get(ref.campaign.id);
+    if (e === undefined) v.set(ref.campaign.id, { n: 1, ref });
+    else e.n += 1;
+  });
+  for (const [key, v] of votes) {
+    const p = projects.get(key);
+    if (p === undefined) continue;
+    let best: { id: string; n: number; ref: ProjectRef } | null = null;
+    for (const [id, e] of v) {
+      if (best === null || e.n > best.n || (e.n === best.n && id < best.id)) best = { id, ...e };
+    }
+    if (best !== null) p.ref = { ...p.ref, campaignId: best.id, campaign: best.ref.campaign };
+  }
+}
+
 export function fuse(input: FusionInput): FusionOutput {
   const metrics: FusionMetrics = {
     evidenceRows: input.evidence.length,
@@ -199,7 +232,7 @@ export function fuse(input: FusionInput): FusionOutput {
   metrics.olderContentVersion = droppedOlderLoad;
 
   const staffById = new Map<string, FusionStaff>(input.staff.map((s) => [s.staffId, s]));
-  const resolve = createProjectResolver(input.campaigns, input.pieces);
+  const resolve = createProjectResolver(input.campaigns, input.pieces, nameKeysByFile(rows));
 
   // 3. project per row; project-level facts (T1 period rows, coverage flags).
   interface ProjectInfo {
@@ -229,6 +262,7 @@ export function fuse(input: FusionInput): FusionOutput {
     if (tier === 'T1') p.t1Rows.push(r);
     if (r.personKind === 'staff') p.hasResolvedPerson = true;
   }
+  settleJobCampaigns(projects, rows, refs);
 
   // 4. the staff rows that may become claims, grouped by (person, project).
   const groups = new Map<
@@ -250,7 +284,9 @@ export function fuse(input: FusionInput): FusionOutput {
       metrics.staffRowsDropped.notCurrent += 1;
       return;
     }
-    const ref = refs[i] as ProjectRef;
+    const rowRef = refs[i] as ProjectRef;
+    // The project's settled ref, not this row's: every claim on a project names the same campaign.
+    const ref = (rowRef.key === null ? undefined : projects.get(rowRef.key)?.ref) ?? rowRef;
     const key = ref.key ?? `none:${r.accountId}`;
     const gk = `${r.staffId}\u0000${key}`;
     let g = groups.get(gk);

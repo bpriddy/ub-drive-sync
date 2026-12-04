@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { deriveProjectContext, normaliseSegment, splitPath } from '../project-context';
+import {
+  deriveProjectContext,
+  isPeriodContainer,
+  normaliseSegment,
+  splitPath,
+} from '../project-context';
 
 const ACME = new Set(['ACME']);
 const ctx = (path: string, name: string, campaignId: string | null = null) =>
@@ -90,5 +95,40 @@ describe('deriveProjectContext', () => {
       deriveProjectContext({ path: null, name: 'x', campaignId: null }, { knownPrefixes: ACME })
         .strength,
     ).toBe('none');
+  });
+});
+
+describe('period folders group projects (v3)', () => {
+  it('recognises period-only grouping folders', () => {
+    for (const s of [
+      '2024 projects',
+      'h2 2024',
+      'h2 2024/2025 projects',
+      '2022/2023 projects',
+      'q3 2023',
+      'fy24',
+      'fy 2024 archive',
+    ]) {
+      expect(isPeriodContainer(s)).toBe(true);
+    }
+  });
+  it('keeps real project names that carry a year', () => {
+    for (const s of [
+      '2025 brand',
+      "holiday '24",
+      'original bag 24',
+      'brand 2025 positioning',
+      'projects',
+    ]) {
+      expect(isPeriodContainer(s)).toBe(false);
+    }
+  });
+  it('takes the project folder below period folders as the name key', () => {
+    const c = ctx('RIMOWA / Projects / 02. 2024 Projects / 00_FUN LUX 3 / Deck / a.pdf', 'a.pdf');
+    expect(c.strength).toBe('name_key');
+    expect(c.nameKey).toBe('projects / 2024 projects / 00_fun lux 3');
+    expect(ctx("RIMOWA / 03. H2 2024 / Holiday '24 / b.pdf", 'b.pdf').nameKey).toBe(
+      "h2 2024 / holiday '24",
+    );
   });
 });

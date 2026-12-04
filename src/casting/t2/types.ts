@@ -27,7 +27,7 @@ export type {
 };
 
 /** Written into `extractor_version`. A change of derivation rules bumps it (new rows, old rows purgeable). */
-export const T2_EXTRACTOR_VERSION = 't2-activity-v1';
+export const T2_EXTRACTOR_VERSION = 't2-activity-v2';
 /**
  * `sync_runs.source` of an apply run. No CHECK on the column in the GUB
  * migrations read. The D3 record drafted in the UB epic names only T1 and T3:

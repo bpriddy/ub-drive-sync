@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compareExtractorVersion, supersedeByVersion } from '../supersede';
-import { createProjectResolver } from '../project';
+import { createProjectResolver, nameKeysByFile } from '../project';
 import { addDays, campaignPeriod, deriveClaimPeriod, envelope, periodsOverlap } from '../period';
 import {
   ACCOUNT,
@@ -115,6 +115,25 @@ describe('project resolver ladder', () => {
       `name:${ACCOUNT}:launch-plan`,
     );
     expect(resolve(ev({ source: 'drive_content', location: 'name:launch-plan' })).key).toBeNull();
+  });
+
+  it("a T2 or T3 row with no job or campaign takes its FILE's T1 name key", () => {
+    resetIds();
+    const t1 = ev({ source: 'drive_metadata', fileId: 'file-a', location: 'name:holiday 24' });
+    const byFile = createProjectResolver(campaigns(), pieces(), nameKeysByFile([t1]));
+    const doc = ev({ source: 'drive_content', fileId: 'file-a', location: 'page 3' });
+    const act = ev({
+      source: 'drive_activity',
+      fileId: 'file-a',
+      location: '2025-03;edits=8;days=2',
+    });
+    expect(byFile(doc).key).toBe(`name:${ACCOUNT}:holiday 24`);
+    expect(byFile(act).key).toBe(byFile(t1).key);
+    // another file, or a row that already names a job, is not touched
+    expect(byFile(ev({ source: 'drive_content', fileId: 'file-b' })).key).toBeNull();
+    expect(
+      byFile(ev({ source: 'drive_content', fileId: 'file-a', jobNumber: 'UNKNOWN1' })).key,
+    ).toBe(`job:${ACCOUNT}:UNKNOWN1`);
   });
 
   it('ids the catalog does not know are ignored', () => {

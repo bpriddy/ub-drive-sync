@@ -47,7 +47,7 @@ describe('emitPresenceRow', () => {
       jobNumber: 'ACME55000216',
       periodStart: '2025-01-01',
       periodEnd: '2025-12-31',
-      extractorVersion: 't1-metadata-v2',
+      extractorVersion: 't1-metadata-v3',
       syncRunId: 'run-x',
     });
   });
