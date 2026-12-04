@@ -78,9 +78,22 @@ describe('createProjectResolver', () => {
     expect(resolver.resolve(byId('f3'))).toBeNull();
     expect(resolver.resolve(byId('f5'))).toBeNull();
   });
-  it('a folder name alone is never an identity (no name-key rung)', () => {
+  it('falls back to the T1 name key of the project folder, with no project columns', () => {
     const f = { ...byId('f3'), path: 'Acme / Spring Launch / x.pdf' };
-    expect(resolver.resolve(f)).toBeNull();
+    expect(resolver.resolve(f)).toEqual({
+      key: 'name:spring launch',
+      basis: 'name_key',
+      jobNumber: null,
+      campaignId: null,
+      pieceId: null,
+    });
+  });
+
+  it('a file directly under the root or only under period folders has no project', () => {
+    expect(resolver.resolve({ ...byId('f3'), name: 'x.pdf', path: 'Acme / x.pdf' })).toBeNull();
+    expect(
+      resolver.resolve({ ...byId('f3'), name: 'x.pdf', path: 'Acme / 02. 2024 Projects / x.pdf' }),
+    ).toBeNull();
   });
 });
 

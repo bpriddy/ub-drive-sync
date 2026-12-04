@@ -40,7 +40,7 @@ import {
 import { assertExperienceInvariants } from './invariants';
 import { addDays, deriveClaimPeriod, envelope, campaignPeriod, periodsOverlap } from './period';
 import { keepNewestLoadPerFile } from './newest-load';
-import { createProjectResolver, type ProjectRef } from './project';
+import { createProjectResolver, nameKeysByFile, type ProjectRef } from './project';
 import { scoreClaim, type ScoreRow } from './score';
 import { supersedeByVersion } from './supersede';
 import type {
@@ -199,7 +199,7 @@ export function fuse(input: FusionInput): FusionOutput {
   metrics.olderContentVersion = droppedOlderLoad;
 
   const staffById = new Map<string, FusionStaff>(input.staff.map((s) => [s.staffId, s]));
-  const resolve = createProjectResolver(input.campaigns, input.pieces);
+  const resolve = createProjectResolver(input.campaigns, input.pieces, nameKeysByFile(rows));
 
   // 3. project per row; project-level facts (T1 period rows, coverage flags).
   interface ProjectInfo {

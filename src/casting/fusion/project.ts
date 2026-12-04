@@ -10,7 +10,11 @@
  *                                          number that names a catalog piece
  *   2. job         `job:<account>:<code>`  a job number the catalog does not know
  *   3. campaign    `campaign:<id>`         campaign_id known to the catalog
- *   4. name        `name:<account>:<key>`  T1 name-keyed project (location `name:<key>`)
+ *   4. name        `name:<account>:<key>`  T1 name-keyed project (location `name:<key>`);
+ *                                          a T2 or T3 row with no job number or campaign
+ *                                          takes the name key of its FILE's T1 row, so a
+ *                                          document that names a person corroborates the
+ *                                          project folder it sits in
  *   5. none        null                    no project: such a claim is never served
  *
  * Ids the catalog does not know are ignored, not trusted (a foreign key would
@@ -34,9 +38,29 @@ export type ProjectResolver = (row: FusionEvidence) => ProjectRef;
 
 const NAME_PREFIX = 'name:';
 
+/** File id -> T1 name key, from the account's drive_metadata rows (location `name:<key>`). */
+export function nameKeysByFile(rows: readonly FusionEvidence[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const r of rows) {
+    const key = t1NameKey(r);
+    if (key !== null && !out.has(r.fileId)) out.set(r.fileId, key);
+  }
+  return out;
+}
+
+function t1NameKey(row: FusionEvidence): string | null {
+  return row.source === 'drive_metadata' &&
+    row.location !== null &&
+    row.location.startsWith(NAME_PREFIX) &&
+    row.location.length > NAME_PREFIX.length
+    ? row.location.slice(NAME_PREFIX.length)
+    : null;
+}
+
 export function createProjectResolver(
   campaigns: readonly FusionCampaign[],
   pieces: readonly FusionPiece[],
+  fileNameKeys: ReadonlyMap<string, string> = new Map(),
 ): ProjectResolver {
   const campaignById = new Map(campaigns.map((c) => [c.id, c]));
   const pieceById = new Map(pieces.map((p) => [p.id, p]));
@@ -90,12 +114,7 @@ export function createProjectResolver(
       };
     }
     const nameKey =
-      row.source === 'drive_metadata' &&
-      row.location !== null &&
-      row.location.startsWith(NAME_PREFIX) &&
-      row.location.length > NAME_PREFIX.length
-        ? row.location.slice(NAME_PREFIX.length)
-        : null;
+      row.source === 'drive_metadata' ? t1NameKey(row) : (fileNameKeys.get(row.fileId) ?? null);
     return {
       key: nameKey === null ? null : `name:${row.accountId}:${nameKey}`,
       jobNumber: null,

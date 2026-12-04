@@ -115,7 +115,7 @@ describe('PgT2RunStore', () => {
       status: 'running',
       details: {
         stage: 'casting_t2',
-        extractor_version: 't2-activity-v1',
+        extractor_version: 't2-activity-v2',
         window_start: '2021-11-19',
       },
     });

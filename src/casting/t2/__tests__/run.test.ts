@@ -136,7 +136,7 @@ describe('apply', () => {
 
     for (const r of rows) {
       expect(r.source).toBe('drive_activity');
-      expect(r.extractorVersion).toBe('t2-activity-v1');
+      expect(r.extractorVersion).toBe('t2-activity-v2');
       expect(r.syncRunId).toBe(report.runId);
       expect(r.roleRaw).toBeNull();
       expect(r.roleNorm).toBeNull();

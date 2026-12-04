@@ -4,23 +4,26 @@
  * re-attribution of a file (a folder move, a campaign merge) is picked up by
  * the next run.
  *
- * Ladder (T2 is weaker than T1, so there is no name-key rung: a folder name
- * is not an identity, and T2 has no job skeleton to aggregate it into):
+ * Ladder:
  *   1. a strict or variant bracket job code in a folder name (the unbracketed
  *      shape needs the T1 prefix census and is switched off here);
  *      the code's piece and campaign come from the catalog when known;
- *   2. the campaign the index attributes the file to (folder attribution).
+ *   2. the campaign the index attributes the file to (folder attribution);
+ *   3. the T1 name key of the file's project folder (v2). The row stores no
+ *      project column for it (job number and campaign stay null): fusion maps
+ *      the row's file onto the same name key through the file's T1 row, so a
+ *      T2 row only ever corroborates the project T1 already named.
  * A campaign or piece id the catalog does not know is dropped (foreign keys
- * would refuse it); a file left with neither a job number nor a campaign has
- * no project and yields no row.
+ * would refuse it); a file with none of the three has no project and yields
+ * no row.
  */
 import { deriveProjectContext } from '../t1/project-context';
 import type { IndexFileRow, ProjectCatalog } from './types';
 
 export interface T2Project {
-  /** Stable key for the claim hash: `job:<code>` or `campaign:<id>`. */
+  /** Stable key for the claim hash: `job:<code>`, `campaign:<id>` or `name:<key>`. */
   key: string;
-  basis: 'job_code' | 'campaign';
+  basis: 'job_code' | 'campaign' | 'name_key';
   jobNumber: string | null;
   campaignId: string | null;
   pieceId: string | null;
@@ -58,6 +61,15 @@ export function createProjectResolver(catalog: ProjectCatalog): ProjectResolver 
           basis: 'campaign',
           jobNumber: null,
           campaignId: indexCampaign,
+          pieceId: null,
+        };
+      }
+      if (ctx.nameKey !== null) {
+        return {
+          key: `name:${ctx.nameKey}`,
+          basis: 'name_key',
+          jobNumber: null,
+          campaignId: null,
           pieceId: null,
         };
       }
