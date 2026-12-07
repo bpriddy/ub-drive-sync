@@ -5,6 +5,7 @@ import type { CampaignObservation } from '../drive/interpret';
 import type { EntityMap } from '../drive/structure';
 import type { IdeaScanStats } from '../drive/idea-scan';
 import type { CandidateInsight } from '../drive/candidate-insight';
+import type { SyncScope } from '../drive/scope';
 
 // ── Per-batch processing ────────────────────────────────────────────────────
 
@@ -31,6 +32,13 @@ export interface EntityCtx {
   accountId: string;
   /** Account ROOT folder id — the org-scope external key on idea rows. */
   accountFolderId: string | null;
+  /**
+   * The office whose record this scan reads and writes (D48); null: the
+   * global record, the account's and campaigns' own columns.
+   */
+  officeId: string | null;
+  /** The drives scanned as one timeline (account scans; [] for campaign scans). */
+  scope: SyncScope;
   accountState: AccountCurrentState;
   accountName: string;
   campaignName: string | null;

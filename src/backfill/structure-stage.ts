@@ -29,7 +29,8 @@ import {
   type CampaignNameDirectory,
   type EntityCtx,
 } from '../scan/batch-types';
-import { persistStructureCache, structureFingerprint, type StructureCache } from './days';
+import { structureFingerprint, type StructureCache } from './days';
+import { persistDriveStructure, type ScopeDrive } from '../drive/scope';
 
 // ── Weekly full pass (CLASSIFY_DEPTH_CAP_MODE=auto, #69) ─────────────────────
 //
@@ -94,7 +95,85 @@ export async function resolveAccountStructure(
     .map((c) => ({ id: c.id, name: c.name, driveFolderId: c.driveFolderId }));
   log(`  Existing campaigns in DB: ${existingCampaigns.length}`);
 
-  const cached = ctx.driveStructureClassification as StructureCache | null;
+  // Each drive of the scope keeps its own structure (D48); the scope's map
+  // is all of them together, so files of any drive attribute to the
+  // account's campaigns.
+  const maps: EntityMap[] = [];
+  for (const drive of ctx.scope.drives) {
+    if (ctx.scope.drives.length > 1) log(`  Drive: ${drive.name}`);
+    maps.push(await resolveDriveEntityMap(ctx, drive, existingCampaigns, opts));
+  }
+  if (maps.length === 0) throw new Error(`No drive to resolve for account ${ctx.accountId}`);
+  let entityMap = mergeEntityMaps(maps);
+
+  const classifiedCounts = {
+    existing: entityMap.classified.filter((c) => c.classification === 'existing_campaign').length,
+    fresh: entityMap.classified.filter((c) => c.classification === 'new_campaign').length,
+    acct: entityMap.classified.filter((c) => c.classification === 'account_level').length,
+  };
+  log(
+    `  Classified: ${classifiedCounts.existing} existing campaigns, ${classifiedCounts.fresh} new candidates, ${classifiedCounts.acct} account-level  [${entityMap.driver}]`,
+  );
+  log('');
+
+  // ── Piece-anchor overlay — fresh from the DB every run, NEVER cached.
+  // Folders that belong to a campaign via campaign_pieces (merged-variant
+  // folders) are pinned to their owning campaign, overriding whatever the
+  // LLM classified them as. This is what makes a merge STICK: without it
+  // the next scan re-creates the merged folder as a new campaign.
+  const pieceRows = await prisma.campaignPiece.findMany({
+    where: { campaign: { accountId: ctx.id } },
+    select: {
+      id: true,
+      name: true,
+      driveFolderId: true,
+      campaignId: true,
+      campaign: { select: { name: true } },
+    },
+  });
+  const pieceAnchors: PieceAnchor[] = pieceRows
+    .filter((p): p is typeof p & { driveFolderId: string } => !!p.driveFolderId)
+    .map((p) => ({
+      driveFolderId: p.driveFolderId,
+      campaignId: p.campaignId,
+      campaignName: p.campaign.name,
+      pieceId: p.id,
+      pieceName: p.name,
+    }));
+  if (pieceAnchors.length > 0) {
+    entityMap = overlayPieceAnchors(entityMap, pieceAnchors);
+    log(`  Piece anchors: ${pieceAnchors.length} folder(s) pinned to their owning campaign`);
+    log('');
+  }
+
+  const folderPathById = new Map(entityMap.allFolders.map((f) => [f.id, f.path]));
+  const attributor = buildAttributor(entityMap, pieceAnchors);
+  const familyByCampaignId = new Map(existingCampaigns.map((c) => [c.id, [c.name]]));
+  for (const a of pieceAnchors) {
+    const fam = familyByCampaignId.get(a.campaignId);
+    if (fam) fam.push(a.pieceName);
+    else familyByCampaignId.set(a.campaignId, [a.campaignName, a.pieceName]);
+  }
+  const nameDirectory = buildCampaignNameDirectory(entityMap, existingCampaigns);
+  log(
+    `  Known-campaign vocabulary for per-file LLM: ${nameDirectory.knownCampaignNames.length} name${nameDirectory.knownCampaignNames.length === 1 ? '' : 's'}`,
+  );
+  log('');
+
+  return { attributor, nameDirectory, familyByCampaignId, folderPathById };
+}
+
+/**
+ * One drive's classified folder map: from its cache, or gathered and
+ * classified, and cached on the drive (D48: structure stays per drive).
+ */
+async function resolveDriveEntityMap(
+  ctx: EntityCtx,
+  drive: ScopeDrive,
+  existingCampaigns: Array<{ id: string; name: string; driveFolderId: string }>,
+  opts: { trustCache: boolean; persistCache: boolean },
+): Promise<EntityMap> {
+  const cached = drive.structureClassification as StructureCache | null;
   let entityMap: EntityMap | null = null;
 
   if (opts.trustCache && cached?.entityMap) {
@@ -106,7 +185,7 @@ export async function resolveAccountStructure(
     const isTTY = process.stdout.isTTY === true;
     let lastTick = Date.now();
     const folders = await timed('structure_walk', () =>
-      gatherFolders(ctx.folderId, ctx.name, {
+      gatherFolders(drive.folderId, drive.name, {
         onProgress: (n) => {
           if (!isTTY) return;
           if (Date.now() - lastTick < 150) return;
@@ -174,7 +253,7 @@ export async function resolveAccountStructure(
         classifyFolders({
           accountId: ctx.id,
           accountName: ctx.name,
-          rootFolderId: ctx.folderId,
+          rootFolderId: drive.folderId,
           folders,
           existingCampaigns,
           depthCap: cap,
@@ -220,7 +299,7 @@ export async function resolveAccountStructure(
           ? reused
           : { ...reused, allFolders: folders, folderCount: folders.length };
       if (fullPass && fullPassAt) {
-        await persistStructureCache(ctx.accountId, { ...cached, fullPassAt });
+        await persistDriveStructure(ctx.accountId, drive, { ...cached, fullPassAt });
       }
     } else {
       if (!classified) {
@@ -245,7 +324,7 @@ export async function resolveAccountStructure(
                   config.CLASSIFY_DEFAULT_DEPTH_CAP,
                 ),
               );
-        await persistStructureCache(ctx.accountId, {
+        await persistDriveStructure(ctx.accountId, drive, {
           fingerprint: nextFingerprint,
           entityMap,
           folders,
@@ -256,59 +335,16 @@ export async function resolveAccountStructure(
     }
   }
 
-  const classifiedCounts = {
-    existing: entityMap.classified.filter((c) => c.classification === 'existing_campaign').length,
-    fresh: entityMap.classified.filter((c) => c.classification === 'new_campaign').length,
-    acct: entityMap.classified.filter((c) => c.classification === 'account_level').length,
+  return entityMap!;
+}
+
+/** One scope's drives as one map: their folders and classifications together. */
+function mergeEntityMaps(maps: EntityMap[]): EntityMap {
+  if (maps.length === 1) return maps[0]!;
+  return {
+    ...maps[0]!,
+    allFolders: maps.flatMap((m) => m.allFolders),
+    classified: maps.flatMap((m) => m.classified),
+    folderCount: maps.reduce((n, m) => n + m.folderCount, 0),
   };
-  log(
-    `  Classified: ${classifiedCounts.existing} existing campaigns, ${classifiedCounts.fresh} new candidates, ${classifiedCounts.acct} account-level  [${entityMap.driver}]`,
-  );
-  log('');
-
-  // ── Piece-anchor overlay — fresh from the DB every run, NEVER cached.
-  // Folders that belong to a campaign via campaign_pieces (merged-variant
-  // folders) are pinned to their owning campaign, overriding whatever the
-  // LLM classified them as. This is what makes a merge STICK: without it
-  // the next scan re-creates the merged folder as a new campaign.
-  const pieceRows = await prisma.campaignPiece.findMany({
-    where: { campaign: { accountId: ctx.id } },
-    select: {
-      id: true,
-      name: true,
-      driveFolderId: true,
-      campaignId: true,
-      campaign: { select: { name: true } },
-    },
-  });
-  const pieceAnchors: PieceAnchor[] = pieceRows
-    .filter((p): p is typeof p & { driveFolderId: string } => !!p.driveFolderId)
-    .map((p) => ({
-      driveFolderId: p.driveFolderId,
-      campaignId: p.campaignId,
-      campaignName: p.campaign.name,
-      pieceId: p.id,
-      pieceName: p.name,
-    }));
-  if (pieceAnchors.length > 0) {
-    entityMap = overlayPieceAnchors(entityMap, pieceAnchors);
-    log(`  Piece anchors: ${pieceAnchors.length} folder(s) pinned to their owning campaign`);
-    log('');
-  }
-
-  const folderPathById = new Map(entityMap.allFolders.map((f) => [f.id, f.path]));
-  const attributor = buildAttributor(entityMap, pieceAnchors);
-  const familyByCampaignId = new Map(existingCampaigns.map((c) => [c.id, [c.name]]));
-  for (const a of pieceAnchors) {
-    const fam = familyByCampaignId.get(a.campaignId);
-    if (fam) fam.push(a.pieceName);
-    else familyByCampaignId.set(a.campaignId, [a.campaignName, a.pieceName]);
-  }
-  const nameDirectory = buildCampaignNameDirectory(entityMap, existingCampaigns);
-  log(
-    `  Known-campaign vocabulary for per-file LLM: ${nameDirectory.knownCampaignNames.length} name${nameDirectory.knownCampaignNames.length === 1 ? '' : 's'}`,
-  );
-  log('');
-
-  return { attributor, nameDirectory, familyByCampaignId, folderPathById };
 }

@@ -11,8 +11,12 @@ import { Prisma } from '@prisma/client';
 
 const { prismaMock } = vi.hoisted(() => ({
   prismaMock: {
-    account: { findUniqueOrThrow: vi.fn() },
+    account: { findUniqueOrThrow: vi.fn(), findUnique: vi.fn() },
     campaign: { findUniqueOrThrow: vi.fn() },
+    // No account_drives rows: the account's legacy drive_folder_id is its one
+    // global drive (D48), with its state on the account's own columns.
+    accountDrive: { findMany: vi.fn(async () => []), count: vi.fn(async () => 0) },
+    office: { findUnique: vi.fn() },
   },
 }));
 
@@ -52,6 +56,7 @@ const campaignArgs: Args = { ...base, campaignId: 'camp-1' };
 beforeEach(() => {
   prismaMock.account.findUniqueOrThrow.mockReset();
   prismaMock.campaign.findUniqueOrThrow.mockReset();
+  prismaMock.account.findUnique.mockReset().mockImplementation(async () => accountRow());
 });
 
 describe('loadEntity — the files cache stays out of the row', () => {
@@ -120,6 +125,7 @@ describe('loadEntity — the files cache stays out of the row', () => {
       folderId: 'folder-acme',
       accountId: 'acc-1',
       accountFolderId: 'folder-acme',
+      officeId: null,
       driveBootstrapCursor: '2024-03-01',
       driveStructureClassification: { fingerprint: 'abc' },
       statusMarkdown: '- Acme is a test account',

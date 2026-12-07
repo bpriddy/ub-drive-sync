@@ -60,6 +60,7 @@ import { parseSeedEditStatsArgs, seedEditStats } from './forward/seed';
 import { parseRefreshSnapshotsArgs, refreshFileSnapshots } from './drive/snapshot-refresh';
 import { runCampaignMerge } from './drive/campaign-merge';
 import { clearAccountComplete } from './drive/clear-account';
+import { forwardEligibleScopes } from './drive/scope';
 import { resolveIdeaTarget, runIdeaExtraction } from './drive/idea-runner';
 import { derivePiecesForAccount } from './drive/piece-derive';
 import { drainCountsFor, exitCodeFor } from './exit-code';
@@ -115,6 +116,8 @@ interface ParsedArgs {
   /** extract-ideas targeting. */
   campaignName?: string;
   folderId?: string;
+  /** derive-pieces: the office whose dossiers and pieces (D48); absent: global. */
+  officeId?: string;
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -279,6 +282,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       else if (arg === '--account-name') {
         out.accountName = positional[i + 1];
         i++;
+      } else if (arg.startsWith('--office-id=')) out.officeId = arg.slice('--office-id='.length);
+      else if (arg === '--office-id') {
+        out.officeId = positional[i + 1];
+        i++;
       } else if (arg === '--confirm') out.confirm = true;
     }
     if (!out.accountId && !out.accountName) {
@@ -420,19 +427,19 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
       // row) so the audit trail reads "scheduled system enqueue", not an
       // operator's identity — same pattern the auto-continuation chain
       // in backfill-queue already uses.
-      const eligible = await prisma.account.findMany({
-        where: {
-          driveBootstrapCompletedAt: { not: null },
-        },
-        select: { id: true, name: true },
-      });
+      // One forward run per scope (D48): an account's office, or its global
+      // drives, once every drive of the scope has finished its bootstrap. An
+      // account not yet moved to account_drives is one global scope, as
+      // before.
+      const eligible = await forwardEligibleScopes();
 
       let enqueued = 0;
       let skippedInFlight = 0;
-      for (const acc of eligible) {
+      for (const sc of eligible) {
         const inFlight = await prisma.driveSyncRun.findFirst({
           where: {
-            accountId: acc.id,
+            accountId: sc.accountId,
+            officeId: sc.officeId,
             mode: 'forward',
             status: { in: ['pending', 'running'] },
           },
@@ -444,7 +451,8 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
         }
         await prisma.driveSyncRun.create({
           data: {
-            accountId: acc.id,
+            accountId: sc.accountId,
+            officeId: sc.officeId,
             mode: 'forward',
             requestedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
             allRemaining: false,
@@ -456,7 +464,7 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
 
       const drain = await processBackfillQueue();
       return {
-        eligibleAccounts: eligible.length,
+        eligibleScopes: eligible.length,
         enqueued,
         skippedInFlight,
         drain,
@@ -505,6 +513,7 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
       const results = await derivePiecesForAccount({
         accountId: account.id,
         apply: args.confirm ?? false,
+        officeId: args.officeId ?? null,
       });
       return {
         accountName: account.name,

@@ -70,6 +70,11 @@ vi.mock('../../prisma', () => ({
   },
 }));
 vi.mock('../../logger', () => ({ logger: { warn: m.warn } }));
+// The account's drives (D48): its legacy drive_folder_id here.
+vi.mock('../scope', () => ({
+  accountFolderIds: async (id: string) =>
+    m.db.accounts.filter((a) => a.id === id).map((a) => a.driveFolderId),
+}));
 vi.mock('../client', () => ({
   probeFolder: m.probe,
   // A 404 is the refusal; anything else is not.

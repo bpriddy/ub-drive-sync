@@ -89,6 +89,8 @@ const ctx: EntityCtx = {
   driveBootstrapFiles: null,
   reviewerEmail: null,
   reviewerStaffId: null,
+  officeId: null,
+  scope: { accountId: 'acc-1', officeId: null, officeName: null, drives: [] },
 } as EntityCtx;
 
 function file(id: string): TraversedFile {

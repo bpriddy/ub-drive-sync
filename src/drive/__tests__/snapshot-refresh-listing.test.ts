@@ -21,6 +21,8 @@ const db = vi.hoisted(() => ({
   root: 'R',
   created: [] as Array<Record<string, unknown>>,
 }));
+// The account's drives (D48): its legacy drive_folder_id here.
+vi.mock('../scope', () => ({ accountFolderIds: async () => [db.root] }));
 vi.mock('../../prisma', () => ({
   prisma: {
     account: {

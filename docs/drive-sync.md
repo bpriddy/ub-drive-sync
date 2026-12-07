@@ -198,6 +198,37 @@ to the system-staff UUID `dcd5d8e3-0000-4000-a000-000000000001`.
 
 ---
 
+## Offices and drives (D48)
+
+Client details and status are kept per Anomaly office (gcp-universal-backend
+D48, #317). An account can have several drives (`account_drives`), each with
+an office, or none: a drive with no office is global.
+
+- **A run is one scope:** an account and an office, or the account's global
+  drives (`drive_sync_runs.office_id`; null is global). `src/drive/scope.ts`.
+- **One timeline per scope.** The scope's drives are walked together, day by
+  day. Each drive keeps its own cursor, structure cache and files cache; a
+  file is pending while its day is past its own drive's cursor, so a drive
+  linked later still has its history read. A drive whose backfill is done is
+  forward sync's.
+- **Which record.** A scope reads and writes only its own record:
+  `account_offices` / `campaign_offices` for an office, the account's and
+  campaigns' own columns for global (`src/drive/record.ts`). Nothing from an
+  office's drive is written to the global record. An office does not keep
+  `industry`. A new campaign found in an office's drive is created as identity
+  only (name, folder); its fields and markdown go on that office's record. A
+  piece is created with its scope's office.
+- **Sync never overrides a person's value:** a field whose latest change row
+  on that record was written by a person, and not applied from a proposal, is
+  left as it is.
+- **Proposals, change rows and runs carry the office.** Forward sync proposes
+  against the scope's record.
+- **Not moved yet:** an account with no `account_drives` but a
+  `drive_folder_id` is one global scope whose state is the account's own
+  `drive_*` columns, exactly as before (#321 moves them).
+- **forward-all** queues one run per scope whose drives have all finished
+  their bootstrap.
+
 ## Bootstrap chain cache
 
 The 5-minute prelude (gather folders, LLM classify, discover files) is

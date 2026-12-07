@@ -35,6 +35,13 @@ vi.mock('../days', async (importActual) => ({
   persistBootstrapFilesCache: vi.fn(),
   loadBootstrapFilesCache: m.loadBootstrapFilesCache,
 }));
+// The per-drive state (D48), recorded as the account-level calls were.
+vi.mock('../../drive/scope', () => ({
+  loadDriveFiles: (accountId: string) => m.loadBootstrapFilesCache(accountId),
+  persistDriveFiles: vi.fn(),
+  persistDriveCursor: (accountId: string, _drive: unknown, ymd: string, done: boolean) =>
+    m.persistCursor(accountId, ymd, done),
+}));
 vi.mock('../../scan/process-batch', () => ({ processBatch: m.processBatch }));
 vi.mock('../../scan/output', () => ({
   log: vi.fn(),
@@ -96,6 +103,23 @@ beforeEach(() => {
     folderId: 'root-1',
     accountId: 'acc-1',
     driveBootstrapCursor: null,
+    officeId: null,
+    scope: {
+      accountId: 'acc-1',
+      officeId: null,
+      officeName: null,
+      drives: [
+        {
+          id: null,
+          folderId: 'root-1',
+          name: 'Acme',
+          bootstrapCursor: null,
+          bootstrapCompletedAt: null,
+          forwardCursorAt: null,
+          structureClassification: null,
+        },
+      ],
+    },
   });
   m.loadBootstrapFilesCache.mockResolvedValue({
     files: [FILE],

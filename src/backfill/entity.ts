@@ -2,12 +2,12 @@
 // former scripts/backfill.ts monolith — behavior-preserving reorganization.
 import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
-import { buildAccountCurrentState, buildCampaignCurrentState } from '../drive/schema';
+import { readAccountRecord, readCampaignRecords } from '../drive/record';
+import { loadScope, scopeLabel } from '../drive/scope';
 import type { EntityCtx } from '../scan/batch-types';
 import type { Args } from './args';
 
 export type { EntityCtx } from '../scan/batch-types';
-import { ymdFromDate } from './days';
 
 // ── Entity ───────────────────────────────────────────────────────────────────
 
@@ -36,27 +36,38 @@ const ACCOUNT_CTX_SELECT = {
 } satisfies Prisma.AccountSelect;
 
 export async function loadEntity(args: Args): Promise<EntityCtx> {
+  const officeId = args.officeId ?? null;
   if (args.accountId) {
     const a = await prisma.account.findUniqueOrThrow({
       where: { id: args.accountId },
       select: ACCOUNT_CTX_SELECT,
     });
-    if (!a.driveFolderId) throw new Error(`Account ${a.name} has no drive_folder_id`);
+    // The drives this scope walks as one timeline (D48): the office's, or
+    // the global ones (the legacy drive_folder_id until the account's
+    // drives are moved to account_drives).
+    const scope = await loadScope(a.id, officeId);
+    const first = scope.drives[0];
+    if (!first) {
+      throw new Error(`Account ${a.name} has no ${scopeLabel(scope)} drive to scan`);
+    }
+    const record = await readAccountRecord(a, officeId);
     return {
       type: 'account',
       id: a.id,
       name: a.name,
-      folderId: a.driveFolderId,
+      folderId: first.folderId,
       accountId: a.id,
-      accountFolderId: a.driveFolderId,
-      accountState: buildAccountCurrentState(a),
+      accountFolderId: first.folderId,
+      officeId,
+      scope,
+      accountState: record.state,
       accountName: a.name,
       campaignName: null,
       campaignState: null,
-      statusMarkdown: a.statusMarkdown ?? null,
-      statusSensitiveMarkdown: a.statusSensitiveMarkdown ?? null,
-      driveBootstrapCursor: ymdFromDate(a.driveBootstrapCursor),
-      driveStructureClassification: a.driveStructureClassification,
+      statusMarkdown: record.statusMarkdown,
+      statusSensitiveMarkdown: record.statusSensitiveMarkdown,
+      driveBootstrapCursor: first.bootstrapCursor,
+      driveStructureClassification: first.structureClassification,
       reviewerEmail: a.owner?.email ?? null,
       reviewerStaffId: a.owner?.id ?? null,
     };
@@ -66,21 +77,32 @@ export async function loadEntity(args: Args): Promise<EntityCtx> {
     include: { account: { select: ACCOUNT_CTX_SELECT } },
   });
   if (!c.driveFolderId) throw new Error(`Campaign ${c.name} has no drive_folder_id`);
+  // A campaign scan reads and writes the office's records too; its cursor and
+  // structure cache are the scope's first drive's, as they were the account's.
+  const scope = await loadScope(c.account.id, officeId);
+  const first = scope.drives[0] ?? null;
+  const [accountRecord, campaignRecords] = await Promise.all([
+    readAccountRecord(c.account, officeId),
+    readCampaignRecords([c], officeId),
+  ]);
+  const campaignRecord = campaignRecords.get(c.id)!;
   return {
     type: 'campaign',
     id: c.id,
     name: c.name,
     folderId: c.driveFolderId,
     accountId: c.account.id,
-    accountFolderId: c.account.driveFolderId ?? null,
-    accountState: buildAccountCurrentState(c.account),
+    accountFolderId: first?.folderId ?? c.account.driveFolderId ?? null,
+    officeId,
+    scope,
+    accountState: accountRecord.state,
     accountName: c.account.name,
     campaignName: c.name,
-    campaignState: buildCampaignCurrentState(c),
-    statusMarkdown: c.statusMarkdown ?? null,
-    statusSensitiveMarkdown: c.statusSensitiveMarkdown ?? null,
-    driveBootstrapCursor: ymdFromDate(c.account.driveBootstrapCursor),
-    driveStructureClassification: c.account.driveStructureClassification,
+    campaignState: campaignRecord.state,
+    statusMarkdown: campaignRecord.statusMarkdown,
+    statusSensitiveMarkdown: campaignRecord.statusSensitiveMarkdown,
+    driveBootstrapCursor: first?.bootstrapCursor ?? null,
+    driveStructureClassification: first?.structureClassification ?? null,
     reviewerEmail: c.account.owner?.email ?? null,
     reviewerStaffId: c.account.owner?.id ?? null,
   };

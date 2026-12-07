@@ -70,6 +70,7 @@
  */
 
 import { prisma } from '../prisma';
+import { accountFolderIds } from './scope';
 import { log, rule } from '../scan/output';
 import { isListingUnavailableError, listingFailureCause, probeFolder } from './client';
 import {
@@ -417,14 +418,21 @@ export async function refreshFileSnapshots(args: {
   const confirm = args.confirm === true;
   const result: SnapshotRefreshResult = { ...emptyCounts(), accounts: 0, confirm };
 
-  const accounts = await prisma.account.findMany({
+  // One entry per drive of each account (D48): its account_drives, or the
+  // legacy drive_folder_id of an account not yet moved.
+  const accounts: Array<{ id: string; name: string; driveFolderId: string }> = [];
+  for (const a of await prisma.account.findMany({
     where: {
-      driveFolderId: { not: null },
+      OR: [{ driveFolderId: { not: null } }, { drives: { some: {} } }],
       ...(args.accountId ? { id: args.accountId } : {}),
     },
-    select: { id: true, name: true, driveFolderId: true },
+    select: { id: true, name: true },
     orderBy: { id: 'asc' },
-  });
+  })) {
+    for (const folderId of await accountFolderIds(a.id)) {
+      accounts.push({ id: a.id, name: a.name, driveFolderId: folderId });
+    }
+  }
   // A mistyped --account-id must not read as "nothing to catch up".
   if (args.accountId && accounts.length === 0) {
     throw new Error('no account with that id has a drive_folder_id');

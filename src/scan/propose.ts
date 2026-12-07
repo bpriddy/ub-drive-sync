@@ -101,6 +101,7 @@ export async function proposeTarget(input: ProposeTargetInput): Promise<ProposeT
       entityType: 'account',
       accountId: ctx.accountId,
       campaignId: null,
+      officeId: ctx.officeId,
       items,
       reviewer,
       expiresAt,
@@ -137,6 +138,7 @@ export async function proposeTarget(input: ProposeTargetInput): Promise<ProposeT
         entityType: input.entityType,
         accountId,
         campaignId,
+        officeId: ctx.officeId,
         property: vc.field,
         state: 'pending',
         expiresAt: { gt: new Date() },
@@ -156,6 +158,7 @@ export async function proposeTarget(input: ProposeTargetInput): Promise<ProposeT
         entityType: input.entityType,
         accountId,
         campaignId,
+        officeId: ctx.officeId,
         property: vc.field,
         currentValue: toJson(vc.previousValue),
         proposedValue: proposedJson,
@@ -183,6 +186,7 @@ export async function proposeTarget(input: ProposeTargetInput): Promise<ProposeT
       entityType: input.entityType,
       accountId,
       campaignId,
+      officeId: ctx.officeId,
       items: notes,
       reviewer,
       expiresAt,
@@ -214,6 +218,8 @@ export async function loadPendingNoteTexts(args: {
   entityType: 'account' | 'campaign';
   accountId: string | null;
   campaignId: string | null;
+  /** The record's office (D48); null: the global record. */
+  officeId: string | null;
 }): Promise<string[]> {
   const rows = await prisma.driveChangeProposal.findMany({
     where: {
@@ -222,6 +228,7 @@ export async function loadPendingNoteTexts(args: {
       entityType: args.entityType,
       accountId: args.accountId,
       campaignId: args.campaignId,
+      officeId: args.officeId,
       state: 'pending',
       expiresAt: { gt: new Date() },
     },
@@ -265,7 +272,7 @@ export function insightOpHash(op: InsightOp): string {
     entityType: op.candidate.entityType,
     entityId: op.candidate.entityId,
     targetInsightId: op.targetInsightId ?? null,
-    newText: op.op === 'UPDATE' ? op.newText ?? op.candidate.text : null,
+    newText: op.op === 'UPDATE' ? (op.newText ?? op.candidate.text) : null,
     text: op.candidate.text,
   });
   return crypto.createHash('sha256').update(canonical).digest('hex');
@@ -274,7 +281,7 @@ export function insightOpHash(op: InsightOp): string {
 /** The op's final insight text — what lands in the store on approval
  *  (and therefore what gets embedded). */
 export function insightOpFinalText(op: InsightOp): string {
-  return op.op === 'UPDATE' ? op.newText ?? op.candidate.text : op.candidate.text;
+  return op.op === 'UPDATE' ? (op.newText ?? op.candidate.text) : op.candidate.text;
 }
 
 export interface InsightOpProposalRow {
@@ -361,9 +368,7 @@ export async function proposeInsightOps(
   input: ProposeInsightOpsInput,
 ): Promise<ProposeInsightOpsResult> {
   const embed = input.embed ?? embedTexts;
-  const expiresAt = new Date(
-    Date.now() + config.DRIVE_PROPOSAL_TTL_DAYS * 24 * 60 * 60 * 1000,
-  );
+  const expiresAt = new Date(Date.now() + config.DRIVE_PROPOSAL_TTL_DAYS * 24 * 60 * 60 * 1000);
 
   const emittable = input.ops.filter((op) => op.op !== 'NOOP');
   const noops = input.ops.length - emittable.length;
@@ -450,6 +455,7 @@ async function writeNoteBatch(args: {
   entityType: 'account' | 'campaign';
   accountId: string | null;
   campaignId: string | null;
+  officeId: string | null;
   items: ProposeNoteItem[];
   reviewer: { reviewerEmail: string | null; reviewerStaffId: string | null };
   expiresAt: Date;
@@ -471,6 +477,7 @@ async function writeNoteBatch(args: {
         entityType: args.entityType,
         accountId: args.accountId,
         campaignId: args.campaignId,
+        officeId: args.officeId,
       })
     ).map(noteKey),
   );
@@ -494,6 +501,7 @@ async function writeNoteBatch(args: {
       entityType: args.entityType,
       accountId: args.accountId,
       campaignId: args.campaignId,
+      officeId: args.officeId,
       currentValue: Prisma.JsonNull,
       proposedValue: { items } as unknown as Prisma.InputJsonValue,
       reasoning: null,

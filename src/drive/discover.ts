@@ -138,14 +138,20 @@ export async function discoverNewEntities(input: DiscoverInput): Promise<Discove
 
   // ── Pass 1: new-account discovery under the root ─────────────────────────
   const topLevel = await listChildFolders(rootFolderId);
-  const existingAccountFolderIds = new Set(
-    (await prisma.account.findMany({
-      where: { driveFolderId: { not: null } },
-      select: { driveFolderId: true },
-    }))
+  const existingAccountFolderIds = new Set([
+    ...(
+      await prisma.account.findMany({
+        where: { driveFolderId: { not: null } },
+        select: { driveFolderId: true },
+      })
+    )
       .map((a) => a.driveFolderId)
       .filter((v): v is string => !!v),
-  );
+    // Every linked drive (D48), not only the legacy column.
+    ...(await prisma.accountDrive.findMany({ select: { driveFolderId: true } })).map(
+      (d) => d.driveFolderId,
+    ),
+  ]);
 
   for (const folder of topLevel) {
     if (existingAccountFolderIds.has(folder.id)) continue; // already linked
@@ -191,10 +197,12 @@ export async function discoverNewEntities(input: DiscoverInput): Promise<Discove
     }
 
     const existingCampaignFolderIds = new Set(
-      (await prisma.campaign.findMany({
-        where: { accountId: account.id, driveFolderId: { not: null } },
-        select: { driveFolderId: true },
-      }))
+      (
+        await prisma.campaign.findMany({
+          where: { accountId: account.id, driveFolderId: { not: null } },
+          select: { driveFolderId: true },
+        })
+      )
         .map((c) => c.driveFolderId)
         .filter((v): v is string => !!v),
     );
@@ -362,9 +370,8 @@ async function proposeNewEntity(input: ProposeInput): Promise<ProposeOutcome> {
     const accountNameForInterp =
       input.entityType === 'account'
         ? parsed.proposal.name
-        : input.parentAccountName ?? '(unknown account)';
-    const campaignNameForInterp =
-      input.entityType === 'campaign' ? parsed.proposal.name : null;
+        : (input.parentAccountName ?? '(unknown account)');
+    const campaignNameForInterp = input.entityType === 'campaign' ? parsed.proposal.name : null;
     try {
       observationItems = await collectDiscoveryObservations({
         entityType: input.entityType,

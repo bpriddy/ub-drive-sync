@@ -107,6 +107,8 @@ function opts(over: Partial<ProcessBatchOptions> = {}): ProcessBatchOptions {
       campaignState: null,
       statusMarkdown: null,
       statusSensitiveMarkdown: null,
+      officeId: null,
+      scope: { accountId: 'acct-1', officeId: null, officeName: null, drives: [] },
     } as EntityCtx,
     attributor: () => ACCOUNT_ZONE,
     nameDirectory: null,

@@ -22,6 +22,7 @@ import { notifyReviewers } from '../drive/notify';
 import type { TraversedFile } from '../drive/types';
 import { summarizeError } from '../progress';
 import { loadEntity } from '../backfill/entity';
+import { loadScope, persistDriveForwardCursor, scopeLabel } from '../drive/scope';
 import { DEFAULT_CONCURRENCY, type Args, type BackfillRunResult } from '../backfill/args';
 import { resolveAccountStructure } from '../backfill/structure-stage';
 import { processBatch } from '../scan/process-batch';
@@ -40,6 +41,8 @@ const OVERLAP_MS = 2 * 60 * 1000;
 
 export interface ForwardArgs {
   accountId: string;
+  /** The scope's office (D48); null or absent: the account's global drives. */
+  officeId?: string | null;
   /** The drive_sync_runs row driving this run — stats key their
    *  contribution to it (run framing; retries replace themselves), and the
    *  snapshot and proposal rows the scan writes carry it as drive_sync_run_id. */
@@ -84,33 +87,37 @@ async function runForwardInner(fargs: ForwardArgs): Promise<BackfillRunResult> {
   log('');
   log(rule('Forward sync (Activity-driven — proposes for review)'));
 
-  const account = await prisma.account.findUniqueOrThrow({
-    where: { id: fargs.accountId },
-    select: {
-      name: true,
-      driveFolderId: true,
-      driveBootstrapCompletedAt: true,
-      driveForwardCursorAt: true,
-    },
-  });
-  if (!account.driveFolderId) {
-    log('  No drive_folder_id — nothing to sync.');
+  // The scope's drives (D48): one office's, or the global ones. Each keeps
+  // its own window; their changes are scanned together, as one batch.
+  const officeId = fargs.officeId ?? null;
+  const [account, scope] = await Promise.all([
+    prisma.account.findUniqueOrThrow({ where: { id: fargs.accountId }, select: { name: true } }),
+    loadScope(fargs.accountId, officeId),
+  ]);
+  if (scope.drives.length === 0) {
+    log(`  No ${scopeLabel(scope)} drive — nothing to sync.`);
     return result({});
   }
-  if (!account.driveBootstrapCompletedAt) {
+  if (scope.drives.some((d) => !d.bootstrapCompletedAt)) {
     log('  Bootstrap not complete — forward sync starts after bootstrap. Skipping.');
     return result({});
   }
 
   const to = new Date();
-  const from = account.driveForwardCursorAt ?? account.driveBootstrapCompletedAt;
-  const queryFrom = new Date(from.getTime() - OVERLAP_MS);
-  log(`  Account: ${account.name}  (${fargs.accountId})`);
-  log(`  Window:  (${from.toISOString()} → ${to.toISOString()}]  (+${OVERLAP_MS / 1000}s overlap)`);
-
-  const events = await timed('activity_query', () =>
-    queryActivityWindow(account.driveFolderId!, queryFrom.toISOString(), to.toISOString()),
-  );
+  log(`  Account: ${account.name}  (${fargs.accountId})  ·  ${scopeLabel(scope)}`);
+  const events: Awaited<ReturnType<typeof queryActivityWindow>> = [];
+  for (const drive of scope.drives) {
+    const from = drive.forwardCursorAt ?? drive.bootstrapCompletedAt!;
+    const queryFrom = new Date(from.getTime() - OVERLAP_MS);
+    log(
+      `  Window (${drive.name}):  (${from.toISOString()} → ${to.toISOString()}]  (+${OVERLAP_MS / 1000}s overlap)`,
+    );
+    events.push(
+      ...(await timed('activity_query', () =>
+        queryActivityWindow(drive.folderId, queryFrom.toISOString(), to.toISOString()),
+      )),
+    );
+  }
   const folded = foldEvents(events);
   log(
     `  Activity: ${folded.totalEvents} event(s) → ${[...folded.filesByDay.values()].reduce((n, s) => n + s.size, 0)} file-day(s) across ${folded.filesByDay.size} day(s)` +
@@ -118,10 +125,9 @@ async function runForwardInner(fargs: ForwardArgs): Promise<BackfillRunResult> {
   );
 
   const advanceCursor = async (toWhen: Date): Promise<void> => {
-    await prisma.account.update({
-      where: { id: fargs.accountId },
-      data: { driveForwardCursorAt: toWhen, driveLastSyncedAt: new Date() },
-    });
+    for (const drive of scope.drives) {
+      await persistDriveForwardCursor(fargs.accountId, drive, toWhen);
+    }
   };
 
   if (folded.filesByDay.size === 0) {
@@ -137,6 +143,7 @@ async function runForwardInner(fargs: ForwardArgs): Promise<BackfillRunResult> {
   // fingerprint drift.
   const ctxArgs: Args = {
     accountId: fargs.accountId,
+    officeId,
     newestFirst: false,
     outputPath: null,
     structureOnly: false,
@@ -219,7 +226,13 @@ async function runForwardInner(fargs: ForwardArgs): Promise<BackfillRunResult> {
     }
     if (meta.mimeType === 'application/vnd.google-apps.folder') continue;
     const parentId = meta.parents?.[0] ?? null;
-    if (isOutsideFolderMap(parentId, ctx.folderId, structure.folderPathById)) outsideFolderMap++;
+    if (
+      ctx.scope.drives.every((d) =>
+        isOutsideFolderMap(parentId, d.folderId, structure.folderPathById),
+      )
+    ) {
+      outsideFolderMap++;
+    }
     const parentPath = (parentId && structure.folderPathById.get(parentId)) || ctx.name;
     files.push({
       id: meta.id,
@@ -267,7 +280,7 @@ async function runForwardInner(fargs: ForwardArgs): Promise<BackfillRunResult> {
     let unchangedGate: { notAfter: Date } | null = null;
     if (config.SKIP_UNCHANGED_CONTENT === 'on') {
       try {
-        const notAfter = await gateCutoff(fargs.accountId);
+        const notAfter = await gateCutoff(fargs.accountId, officeId);
         if (notAfter) {
           unchangedGate = { notAfter };
           log(`  ⏭ unchanged-content gate on — compared with rows up to ${notAfter.toISOString()}`);
