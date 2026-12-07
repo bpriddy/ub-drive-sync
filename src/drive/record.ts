@@ -20,7 +20,13 @@ import {
   type AccountCurrentState,
   type CampaignCurrentState,
 } from './schema';
-import { DRIVE_SYNC_SYSTEM_STAFF_ID } from './heal';
+
+/**
+ * The Drive Sync system staff row (seeded in UB). Defined here, as in
+ * backfill-queue.ts and campaign-merge.ts, so this module does not pull in
+ * config through heal.ts.
+ */
+const DRIVE_SYNC_SYSTEM_STAFF_ID = 'dcd5d8e3-0000-4000-a000-000000000001';
 
 export type RecordEntityType = 'account' | 'campaign';
 
