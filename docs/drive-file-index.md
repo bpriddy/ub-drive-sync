@@ -249,6 +249,7 @@ wins; no match means no row.
 | `moved` | `path` |
 | `modified` | `modified_time` |
 | `mime_changed` | `mime_type` |
+| `campaign_changed` | `campaign_id`, against the campaign whose folder (or piece folder) is nearest above the file in the listing. Only a **non-null** folder campaign that differs from the latest row's counts: NULL → id (the campaign got its `drive_folder_id` after the file was indexed) and id → another id. **Never id → NULL.** Checked after the columns above, so a file that also differs in one of them gets its one row for that reason, and that row carries the folder campaign too. |
 | `created_time_missing` | `created_time` is NULL while the listing has a `createdTime`. Checked last, so a file that also differs in a column above gets its one row for that reason, and that row carries the `created_time` too. |
 
 A `created_time_missing` row is an ordinary catch-up row (`skip_reason =
@@ -260,6 +261,26 @@ account, the `created_time_missing` figure]. After it the latest row has a
 `created_time`, so a re-run writes nothing. A file whose listing has no
 `createdTime` is never selected (it could not be filled in, and would repeat on
 every run).
+
+A `campaign_changed` row is an ordinary catch-up row too, and **adds one row
+per affected file**: when an admin sets a campaign's `drive_folder_id`, every
+already-indexed file under that folder gets one new row on the next catch-up,
+carrying the campaign. The campaign is computed once per file and the same
+value is both compared and written, so the next run finds the latest row equal
+and writes nothing. The first catch-up after this reason exists also corrects
+every file whose latest row names a different campaign than its folders now do
+(for example a v1 campaign scan that attributed it to an enclosing campaign):
+one row each, once.
+
+**Why never id → NULL.** The catch-up sees folders only. A scan row's
+`campaign_id` can also come from the structure classifier (an existing campaign
+the model matched to a folder that is not that campaign's `drive_folder_id`) or
+from the scan's own scope (the campaign being scanned), and casting reads it
+(`campaign:<id>`). "No campaign folder above this file" is therefore no proof
+that the attribution is wrong, and the catch-up adds or corrects a folder
+attribution but never removes one. When some other reason writes a row for such
+a file, the row carries the folder attribution as before: NULL when no campaign
+folder is above the file.
 
 **Deploy order.** The column arrives with gub-schemas 1.26.0 and the matching
 UB migration. Apply the migration **before** deploying an image built against

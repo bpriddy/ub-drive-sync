@@ -207,6 +207,75 @@ describe('snapshotRefreshReason', () => {
     expect(snapshotRefreshReason(undated, latestOf(undated))).toBeNull();
   });
 
+  describe('campaign', () => {
+    const inCampaign = f({ id: 'cc', parents: ['q3-folder'] });
+
+    it('flags null → id: the campaign got its folder after the file was indexed', () => {
+      expect(snapshotRefreshReason(inCampaign, latestOf(inCampaign), undefined, 'camp-1')).toBe(
+        'campaign_changed',
+      );
+    });
+
+    it('is null when the computed campaign equals the latest row’s (no churn)', () => {
+      const row = latestOf(inCampaign, { campaignId: 'camp-1' });
+      expect(snapshotRefreshReason(inCampaign, row, undefined, 'camp-1')).toBeNull();
+      expect(snapshotRefreshReason(file, latestOf(file), undefined, null)).toBeNull();
+    });
+
+    it('flags id → other campaign', () => {
+      const row = latestOf(inCampaign, { campaignId: 'camp-1' });
+      expect(snapshotRefreshReason(inCampaign, row, undefined, 'camp-2')).toBe('campaign_changed');
+    });
+
+    it('never flags id → null: the row’s campaign may come from the classifier or scan scope', () => {
+      const row = latestOf(inCampaign, { campaignId: 'camp-1' });
+      expect(snapshotRefreshReason(inCampaign, row, undefined, null)).toBeNull();
+    });
+
+    it('does not compare the campaign when the caller did not compute it', () => {
+      const row = latestOf(inCampaign, { campaignId: 'camp-1' });
+      expect(snapshotRefreshReason(inCampaign, row)).toBeNull();
+    });
+
+    it('ranks after the other real differences and before created_time_missing', () => {
+      const row = latestOf(inCampaign, { campaignId: 'camp-1', name: 'old.pdf' });
+      expect(snapshotRefreshReason(inCampaign, row, undefined, 'camp-2')).toBe('renamed');
+      expect(
+        snapshotRefreshReason(
+          inCampaign,
+          latestOf(inCampaign, { mimeType: 'text/plain' }),
+          undefined,
+          'camp-2',
+        ),
+      ).toBe('mime_changed');
+      const created = f({
+        id: 'cc2',
+        parents: ['q3-folder'],
+        createdTime: '2025-03-04T05:06:07.000Z',
+      });
+      expect(
+        snapshotRefreshReason(
+          created,
+          latestOf(created, { createdTime: null }),
+          undefined,
+          'camp-2',
+        ),
+      ).toBe('campaign_changed');
+    });
+
+    it('also holds for a legacy campaign row once its account-rooted path is compared', () => {
+      const legacy = latestOf(inCampaign, {
+        path: 'Q3 Launch / x.pdf',
+        campaignId: 'camp-1',
+        syncRunId: RUN,
+      });
+      expect(snapshotRefreshReason(inCampaign, legacy, inCampaign.path, 'camp-1')).toBeNull();
+      expect(snapshotRefreshReason(inCampaign, legacy, inCampaign.path, 'camp-2')).toBe(
+        'campaign_changed',
+      );
+    });
+  });
+
   describe('a v1 campaign row, whose path is rooted at the campaign name', () => {
     const inCampaign = f({ id: 'c', path: 'Acme / 2026 / Q3 Launch / c.pdf' });
     const legacy = latestOf(inCampaign, {
@@ -587,6 +656,109 @@ describe('refreshFileSnapshots', () => {
       expect(res.byReason).toMatchObject({ renamed: 1, created_time_missing: 0 });
       expect(m.db.created).toHaveLength(1);
       expect(m.db.created[0]).toMatchObject({ createdTime: new Date(CREATED) });
+    });
+  });
+
+  describe('the campaign changing under an indexed file', () => {
+    // Current in every column; only the campaign differs.
+    const underNew = f({ id: 'g-null-to-id', parents: ['new-folder'] });
+    const same = f({ id: 'g-same', parents: ['q3-folder'] });
+    const toOther = f({ id: 'g-id-to-other', parents: ['new-folder'] });
+    // The latest row's campaign came from the classifier or scan scope: no
+    // campaign folder above the file, so the listing cannot confirm it.
+    const toNull = f({ id: 'g-id-to-null' });
+    const renamedNull = f({ id: 'g-renamed-null', name: 'Renamed Null.pdf' });
+    const renamedToo = f({ id: 'g-renamed-too', name: 'New Name.pdf', parents: ['new-folder'] });
+    const FOLDERS_G = [
+      { id: 'q3-folder', name: 'Q3 Launch', path: 'Acme / Q3 Launch', depth: 1, parentId: null },
+      {
+        id: 'new-folder',
+        name: 'New Campaign',
+        path: 'Acme / New Campaign',
+        depth: 1,
+        parentId: null,
+      },
+    ];
+
+    beforeEach(() => {
+      m.db.campaigns = [
+        { id: 'camp-q3', driveFolderId: 'q3-folder' },
+        { id: 'camp-new', driveFolderId: 'new-folder' },
+      ];
+      m.db.siblings = [];
+      m.db.latest = [
+        latestOf(underNew),
+        latestOf(same, { campaignId: 'camp-q3' }),
+        latestOf(toOther, { campaignId: 'camp-q3' }),
+        latestOf(toNull, { campaignId: 'camp-q3' }),
+        latestOf(renamedToo, { name: 'Old Name.pdf' }),
+        latestOf(renamedNull, { name: 'Old Null.pdf', campaignId: 'camp-q3' }),
+      ];
+      m.listSubtree.mockResolvedValue({
+        files: [underNew, same, toOther, toNull, renamedToo, renamedNull],
+        folders: FOLDERS_G,
+        folderCount: 2,
+        depthCapHits: 0,
+        stats: {},
+      });
+    });
+
+    it('dry-run counts null → id and id → other as campaign_changed, never id → null', async () => {
+      const res = await refreshFileSnapshots({});
+
+      expect(res).toMatchObject({ filesSeen: 6, rowsPlanned: 4, rowsWritten: 0 });
+      expect(res.byReason).toMatchObject({ campaign_changed: 2, renamed: 2, unindexed: 0 });
+      expect(m.db.created).toEqual([]);
+      expect(output()).toContain('campaign_changed 2');
+    });
+
+    it('with --confirm writes one row per changed file, carrying the campaign it was computed with', async () => {
+      const res = await refreshFileSnapshots({ confirm: true });
+
+      expect(res).toMatchObject({ rowsPlanned: 4, rowsWritten: 4, writeFailures: 0 });
+      const byFile = new Map(m.db.created.map((r) => [r['fileId'], r]));
+      expect(byFile.has('g-same')).toBe(false);
+      expect(byFile.get('g-null-to-id')).toMatchObject({ campaignId: 'camp-new' });
+      expect(byFile.get('g-id-to-other')).toMatchObject({ campaignId: 'camp-new' });
+      // id → null: nothing written, the attribution stays.
+      expect(byFile.has('g-id-to-null')).toBe(false);
+      // Renamed and re-attributed: one row, reported as the rename, carrying the new campaign.
+      expect(m.db.created.filter((r) => r['fileId'] === 'g-renamed-too')).toHaveLength(1);
+      expect(byFile.get('g-renamed-too')).toMatchObject({
+        name: 'New Name.pdf',
+        campaignId: 'camp-new',
+      });
+      // Another reason fires and no campaign folder is above the file: the row
+      // is written for the rename and carries the folder attribution (null),
+      // as every row of this mode did before campaign_changed existed.
+      expect(byFile.get('g-renamed-null')).toMatchObject({
+        name: 'Renamed Null.pdf',
+        campaignId: null,
+      });
+      for (const row of m.db.created) {
+        expect(row).toMatchObject({
+          wasExtracted: false,
+          skipReason: 'index_refresh',
+          syncRunId: null,
+        });
+      }
+    });
+
+    it('is a no-op on the second run: the new rows already carry the campaign', async () => {
+      await refreshFileSnapshots({ confirm: true });
+      const written = new Map(m.db.created.map((r) => [r['fileId'] as string, r]));
+      m.db.latest = m.db.latest.map((r) => {
+        const w = written.get(r.fileId);
+        return w
+          ? { ...r, name: w['name'] as string, campaignId: w['campaignId'] as string | null }
+          : r;
+      });
+      m.db.created = [];
+
+      const res = await refreshFileSnapshots({ confirm: true });
+
+      expect(res.rowsPlanned).toBe(0);
+      expect(m.db.created).toEqual([]);
     });
   });
 
