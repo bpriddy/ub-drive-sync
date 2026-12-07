@@ -734,11 +734,11 @@ describe('refreshFileSnapshots', () => {
         campaignId: 'camp-new',
       });
       // Another reason fires and no campaign folder is above the file: the row
-      // is written for the rename and carries the folder attribution (null),
-      // as every row of this mode did before campaign_changed existed.
+      // is written for the rename and keeps the campaign its latest row had,
+      // so a rename never erases a classifier or scope attribution.
       expect(byFile.get('g-renamed-null')).toMatchObject({
         name: 'Renamed Null.pdf',
-        campaignId: null,
+        campaignId: 'camp-q3',
       });
       for (const row of m.db.created) {
         expect(row).toMatchObject({

@@ -412,6 +412,25 @@ describe.skipIf(!PG_URL)('Drive name index catch-up against Postgres (real schem
       expect(view['f-fresh']!.path).toBe('Acme / Q3 Launch / Fresh Brief.pdf');
     });
 
+    it('a row written for another reason keeps the campaign the file already had', async () => {
+      // Attributed by the scan (not by a campaign folder), then renamed at the account root.
+      await seed({
+        fileId: 'f-classified',
+        name: 'Brief.pdf',
+        path: 'Acme / Brief.pdf',
+        campaign: true,
+        scannedAt: '2026-10-01T10:00:00Z',
+      });
+      m.listing.folders = [];
+      m.listing.files = [listed('f-classified', 'Brief v2.pdf')];
+
+      const res = await refreshFileSnapshots({ accountId: ACCOUNT_ID, confirm: true });
+
+      expect(res).toMatchObject({ rowsPlanned: 1, rowsWritten: 1 });
+      const rows = await rowsOf('f-classified');
+      expect(rows.at(-1)).toMatchObject({ name: 'Brief v2.pdf', campaignId: CAMPAIGN_ID });
+    });
+
     it('a second --confirm writes nothing', async () => {
       await seedIndexAndListing();
       await refreshFileSnapshots({ accountId: ACCOUNT_ID, confirm: true });
