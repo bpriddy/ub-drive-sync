@@ -21,6 +21,7 @@
  */
 
 import { prisma } from '../prisma';
+import { accountFolderIds } from './scope';
 import { logger } from '../logger';
 import { extractIdeasFromFile, type ExtractedIdea } from './idea-extraction';
 import { matchAndMergeIdea, type KnownIdea } from './idea-matcher';
@@ -43,6 +44,13 @@ export interface IdeaScanStats {
 export interface IdeaScanContext {
   /** Account root folder id — the org-scope key on idea rows. */
   accountExternalId: string;
+  /**
+   * Every folder id the account's ideas may carry: one per drive (D48). The
+   * known set is the account's, whichever drive an idea came from.
+   */
+  knownExternalIds: string[];
+  /** The account, when known: its every drive is added to the known set's keys. */
+  accountId: string | null;
   accountName: string | null;
   /** false = dry-run: extract + match in memory, write nothing. */
   apply: boolean;
@@ -53,11 +61,16 @@ export interface IdeaScanContext {
 
 export function createIdeaScanContext(args: {
   accountExternalId: string;
+  /** The account's other drives' folder ids; defaults to accountExternalId alone. */
+  knownExternalIds?: string[];
+  accountId?: string | null;
   accountName: string | null;
   apply: boolean;
 }): IdeaScanContext {
   return {
     accountExternalId: args.accountExternalId,
+    knownExternalIds: [...new Set([args.accountExternalId, ...(args.knownExternalIds ?? [])])],
+    accountId: args.accountId ?? null,
     accountName: args.accountName,
     apply: args.apply,
     stats: { deckFiles: 0, ideasCreated: 0, ideasUpdated: 0, ideasUnchanged: 0, ideaErrors: 0 },
@@ -123,7 +136,18 @@ export async function mergeIdeaCandidates(
     if (ctx.known === null) {
       ctx.known = (
         await prisma.idea.findMany({
-          where: { accountExternalId: ctx.accountExternalId },
+          where: {
+            accountExternalId: {
+              in: ctx.accountId
+                ? [
+                    ...new Set([
+                      ...ctx.knownExternalIds,
+                      ...(await accountFolderIds(ctx.accountId)),
+                    ]),
+                  ]
+                : ctx.knownExternalIds,
+            },
+          },
           select: { id: true, name: true, facets: true },
           orderBy: { createdAt: 'asc' },
         })

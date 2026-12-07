@@ -16,6 +16,7 @@ import { DRIVE_SYNC_SYSTEM_STAFF_ID, castToEntity, projectChangeValue } from '..
 import type { AccountObservation, CampaignObservation } from '../drive/interpret';
 import { log } from './output';
 import type { EntityCtx } from './batch-types';
+import { keptPerOffice, personSetFields, writeRecord } from '../drive/record';
 
 // ── Distillation (the engine's structured-field step) ───────────────────────
 //
@@ -170,22 +171,26 @@ export async function persistTarget(args: {
     return;
   }
   if (target.entityType === 'account' && target.entityId) {
-    await persistAccountTarget(
-      target.entityId,
+    await persistRecordTarget({
+      entityType: 'account',
+      entityId: target.entityId,
+      officeId: ctx.officeId,
       validatedChanges,
       synthesizedMarkdown,
       synthesizedSensitiveMarkdown,
-    );
+    });
     return;
   }
   if (target.entityType === 'campaign' && target.entityStatus === 'existing' && target.entityId) {
-    await persistExistingCampaignTarget(
-      target.entityId,
+    await persistRecordTarget({
+      entityType: 'campaign',
+      entityId: target.entityId,
+      officeId: ctx.officeId,
       validatedChanges,
       synthesizedMarkdown,
       synthesizedSensitiveMarkdown,
-      target.campaignFolderPath,
-    );
+      driveFolderPath: target.campaignFolderPath,
+    });
     return;
   }
   if (target.entityType === 'campaign' && target.entityStatus === 'new') {
@@ -232,17 +237,20 @@ export async function persistTarget(args: {
       });
     }
     if (alreadyCreated) {
-      await persistExistingCampaignTarget(
-        alreadyCreated.id,
+      await persistRecordTarget({
+        entityType: 'campaign',
+        entityId: alreadyCreated.id,
+        officeId: ctx.officeId,
         validatedChanges,
         synthesizedMarkdown,
         synthesizedSensitiveMarkdown,
-        target.campaignFolderPath,
-      );
+        driveFolderPath: target.campaignFolderPath,
+      });
       return;
     }
     await persistNewCampaignTarget({
       accountId: ctx.id,
+      officeId: ctx.officeId,
       campaignName: target.entityName,
       driveFolderId: target.campaignFolderId,
       driveFolderPath: target.campaignFolderPath,
@@ -278,73 +286,42 @@ async function persistPieceTarget(
   });
 }
 
-async function persistAccountTarget(
-  accountId: string,
-  validatedChanges: ValidatedChange[],
-  synthesizedMarkdown: string,
-  synthesizedSensitiveMarkdown: string | null,
-): Promise<void> {
-  const columnUpdates: Record<string, unknown> = {};
-  for (const vc of validatedChanges) {
-    columnUpdates[vc.spec.entityColumn] = castToEntity(vc.spec.changeKind, vc.validatedValue);
-  }
-  columnUpdates['statusMarkdown'] = synthesizedMarkdown;
-  if (synthesizedSensitiveMarkdown !== null) {
-    columnUpdates['statusSensitiveMarkdown'] = synthesizedSensitiveMarkdown;
-  }
-
-  await prisma.$transaction(async (tx) => {
-    await tx.account.update({
-      where: { id: accountId },
-      data: columnUpdates,
-      // RETURNING only the id, not drive_bootstrap_files.
-      select: { id: true },
-    });
-    for (const vc of validatedChanges) {
-      const previousCols = projectChangeValue(vc.spec.changeKind, vc.previousValue, 'previous');
-      const newCols = projectChangeValue(vc.spec.changeKind, vc.validatedValue, 'new');
-      await tx.accountChange.create({
-        data: {
-          accountId,
-          property: vc.field,
-          ...previousCols,
-          ...newCols,
-          changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-        },
-      });
+/**
+ * Persist one record's synthesis: the office's record (ctx.officeId), or the
+ * global one, the entity's own columns (D48). Fields a person set last are
+ * left alone (sync never overrides a person), as are fields an office does
+ * not keep; every write gets its *_changes row, naming the office.
+ */
+async function persistRecordTarget(args: {
+  entityType: 'account' | 'campaign';
+  entityId: string;
+  officeId: string | null;
+  validatedChanges: ValidatedChange[];
+  synthesizedMarkdown: string;
+  synthesizedSensitiveMarkdown: string | null;
+  /** Campaigns only: heals drive_folder_path, never with null. Global only. */
+  driveFolderPath?: string | null;
+}): Promise<void> {
+  const { entityType, entityId, officeId, synthesizedMarkdown, synthesizedSensitiveMarkdown } =
+    args;
+  const personSet = await personSetFields(
+    entityType,
+    entityId,
+    officeId,
+    args.validatedChanges.map((vc) => vc.field),
+  );
+  const validatedChanges = args.validatedChanges.filter((vc) => {
+    if (personSet.has(vc.field)) {
+      log(`      · ${vc.field}: a person set it — left as it is`);
+      return false;
     }
-    await tx.accountChange.create({
-      data: {
-        accountId,
-        property: 'status_markdown',
-        valueText: synthesizedMarkdown,
-        changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-      },
-    });
-    // Per D29: sensitive blob gets its own *_changes row so audit
-    // history can be access-gated independently from the general blob.
-    if (synthesizedSensitiveMarkdown !== null) {
-      await tx.accountChange.create({
-        data: {
-          accountId,
-          property: 'status_sensitive_markdown',
-          valueText: synthesizedSensitiveMarkdown,
-          changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-        },
-      });
+    if (officeId && !keptPerOffice(entityType, vc.spec.entityColumn)) {
+      log(`      · ${vc.field}: not kept per office — skipped`);
+      return false;
     }
+    return true;
   });
-}
 
-async function persistExistingCampaignTarget(
-  campaignId: string,
-  validatedChanges: ValidatedChange[],
-  synthesizedMarkdown: string,
-  synthesizedSensitiveMarkdown: string | null,
-  /** Heals drive_folder_path on rows created before path plumbing existed.
-   *  Only written when non-null — never clobbers a real path with null. */
-  driveFolderPath?: string | null,
-): Promise<void> {
   const columnUpdates: Record<string, unknown> = {};
   for (const vc of validatedChanges) {
     columnUpdates[vc.spec.entityColumn] = castToEntity(vc.spec.changeKind, vc.validatedValue);
@@ -353,51 +330,41 @@ async function persistExistingCampaignTarget(
   if (synthesizedSensitiveMarkdown !== null) {
     columnUpdates['statusSensitiveMarkdown'] = synthesizedSensitiveMarkdown;
   }
-  if (driveFolderPath) {
-    columnUpdates['driveFolderPath'] = driveFolderPath;
+  if (entityType === 'campaign' && !officeId && args.driveFolderPath) {
+    columnUpdates['driveFolderPath'] = args.driveFolderPath;
   }
 
+  const changes = [
+    ...validatedChanges.map((vc) => ({
+      property: vc.field,
+      ...projectChangeValue(vc.spec.changeKind, vc.previousValue, 'previous'),
+      ...projectChangeValue(vc.spec.changeKind, vc.validatedValue, 'new'),
+    })),
+    { property: 'status_markdown', valueText: synthesizedMarkdown },
+    // Per D29: the sensitive blob gets its own *_changes row so its history
+    // can be access-gated apart from the general one.
+    ...(synthesizedSensitiveMarkdown !== null
+      ? [{ property: 'status_sensitive_markdown', valueText: synthesizedSensitiveMarkdown }]
+      : []),
+  ];
+
   await prisma.$transaction(async (tx) => {
-    await tx.campaign.update({
-      where: { id: campaignId },
-      data: columnUpdates,
-    });
-    for (const vc of validatedChanges) {
-      const previousCols = projectChangeValue(vc.spec.changeKind, vc.previousValue, 'previous');
-      const newCols = projectChangeValue(vc.spec.changeKind, vc.validatedValue, 'new');
-      await tx.campaignChange.create({
-        data: {
-          campaignId,
-          property: vc.field,
-          ...previousCols,
-          ...newCols,
-          changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-        },
-      });
-    }
-    await tx.campaignChange.create({
-      data: {
-        campaignId,
-        property: 'status_markdown',
-        valueText: synthesizedMarkdown,
-        changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-      },
-    });
-    if (synthesizedSensitiveMarkdown !== null) {
-      await tx.campaignChange.create({
-        data: {
-          campaignId,
-          property: 'status_sensitive_markdown',
-          valueText: synthesizedSensitiveMarkdown,
-          changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-        },
-      });
+    await writeRecord(tx, entityType, entityId, officeId, columnUpdates);
+    for (const c of changes) {
+      const row = { ...c, officeId, changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID };
+      if (entityType === 'account') {
+        await tx.accountChange.create({ data: { accountId: entityId, ...row } });
+      } else {
+        await tx.campaignChange.create({ data: { campaignId: entityId, ...row } });
+      }
     }
   });
 }
 
 async function persistNewCampaignTarget(args: {
   accountId: string;
+  /** The scope's office: its new campaign's fields go on its record (D48). */
+  officeId: string | null;
   campaignName: string;
   /**
    * Drive folder id for structure-discovered candidates. NULL for
@@ -416,52 +383,26 @@ async function persistNewCampaignTarget(args: {
   synthesizedMarkdown: string;
   synthesizedSensitiveMarkdown: string | null;
 }): Promise<void> {
-  const {
-    accountId,
-    campaignName,
-    driveFolderId,
-    driveFolderPath,
-    validatedChanges,
-    synthesizedMarkdown,
-    synthesizedSensitiveMarkdown,
-  } = args;
-  const initialFields: Record<string, unknown> = {};
-  for (const vc of validatedChanges) {
-    initialFields[vc.spec.entityColumn] = castToEntity(vc.spec.changeKind, vc.validatedValue);
-  }
-
-  await prisma.$transaction(async (tx) => {
-    const created = await tx.campaign.create({
-      data: {
-        ...initialFields,
-        name: campaignName.trim(),
-        accountId,
-        createdBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-        driveFolderId,
-        driveFolderPath,
-        statusMarkdown: synthesizedMarkdown,
-        ...(synthesizedSensitiveMarkdown !== null
-          ? { statusSensitiveMarkdown: synthesizedSensitiveMarkdown }
-          : {}),
-      },
-    });
-    await tx.campaignChange.create({
-      data: {
-        campaignId: created.id,
-        property: 'status_markdown',
-        valueText: synthesizedMarkdown,
-        changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-      },
-    });
-    if (synthesizedSensitiveMarkdown !== null) {
-      await tx.campaignChange.create({
-        data: {
-          campaignId: created.id,
-          property: 'status_sensitive_markdown',
-          valueText: synthesizedSensitiveMarkdown,
-          changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-        },
-      });
-    }
+  const { accountId, officeId } = args;
+  // The campaign itself is identity, shared by every office. An office's
+  // drive gives it only its name and folder; the fields and markdown go on
+  // that office's record.
+  const created = await prisma.campaign.create({
+    data: {
+      name: args.campaignName.trim(),
+      accountId,
+      createdBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
+      driveFolderId: args.driveFolderId,
+      driveFolderPath: args.driveFolderPath,
+    },
+    select: { id: true },
+  });
+  await persistRecordTarget({
+    entityType: 'campaign',
+    entityId: created.id,
+    officeId,
+    validatedChanges: args.validatedChanges,
+    synthesizedMarkdown: args.synthesizedMarkdown,
+    synthesizedSensitiveMarkdown: args.synthesizedSensitiveMarkdown,
   });
 }

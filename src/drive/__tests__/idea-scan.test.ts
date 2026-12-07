@@ -85,6 +85,8 @@ describe('createIdeaScanContext', () => {
     const ctx = ctxOf(true);
     expect(ctx).toEqual({
       accountExternalId: 'acct-root-1',
+      knownExternalIds: ['acct-root-1'],
+      accountId: null,
       accountName: 'Acme',
       apply: true,
       stats: { deckFiles: 0, ideasCreated: 0, ideasUpdated: 0, ideasUnchanged: 0, ideaErrors: 0 },
@@ -174,7 +176,7 @@ describe('mergeIdeaCandidates', () => {
     });
     expect(mocks.findMany).toHaveBeenCalledTimes(1);
     expect(mocks.findMany).toHaveBeenCalledWith({
-      where: { accountExternalId: 'acct-root-1' },
+      where: { accountExternalId: { in: ['acct-root-1'] } },
       select: { id: true, name: true, facets: true },
       orderBy: { createdAt: 'asc' },
     });

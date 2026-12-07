@@ -148,17 +148,38 @@ Only include executions the dossier clearly supports — precision over recall. 
 export async function deriveCampaignPieces(args: {
   campaignId: string;
   apply: boolean;
+  /**
+   * The office whose dossier is read and whose pieces are matched and
+   * created (D48: a piece has one campaign and one office); null: global.
+   */
+  officeId?: string | null;
 }): Promise<DerivePiecesResult> {
-  const campaign = await prisma.campaign.findUniqueOrThrow({
+  const officeId = args.officeId ?? null;
+  const row = await prisma.campaign.findUniqueOrThrow({
     where: { id: args.campaignId },
     select: {
       id: true,
       name: true,
       statusMarkdown: true,
       account: { select: { name: true } },
-      pieces: { select: { id: true, name: true, jobNumber: true }, orderBy: { createdAt: 'asc' } },
+      pieces: {
+        where: { officeId },
+        select: { id: true, name: true, jobNumber: true },
+        orderBy: { createdAt: 'asc' },
+      },
     },
   });
+  // The scope's own dossier: the office's record, or the campaign's own.
+  const officeRecord = officeId
+    ? await prisma.campaignOffice.findUnique({
+        where: { campaignId_officeId: { campaignId: row.id, officeId } },
+        select: { statusMarkdown: true },
+      })
+    : null;
+  const campaign = {
+    ...row,
+    statusMarkdown: officeId ? (officeRecord?.statusMarkdown ?? null) : row.statusMarkdown,
+  };
   // The campaign folder's own bracket code = its anchor job (usually the
   // primary production — the deliverable the campaign is named for).
   const campaignJobNumber = extractJobNumber(campaign.name);
@@ -306,6 +327,7 @@ export async function deriveCampaignPieces(args: {
     const created = await prisma.campaignPiece.create({
       data: {
         campaignId: campaign.id,
+        officeId,
         name,
         statusMarkdown: seededMarkdown,
         ...(mintJobNumber ? { jobNumber: mintJobNumber } : {}),
@@ -327,6 +349,8 @@ export async function deriveCampaignPieces(args: {
 export async function derivePiecesForAccount(args: {
   accountId: string;
   apply: boolean;
+  /** The office whose dossiers and pieces (D48); null or absent: global. */
+  officeId?: string | null;
 }): Promise<DerivePiecesResult[]> {
   const campaigns = await prisma.campaign.findMany({
     where: { accountId: args.accountId },
@@ -336,7 +360,13 @@ export async function derivePiecesForAccount(args: {
   const results: DerivePiecesResult[] = [];
   for (const c of campaigns) {
     try {
-      results.push(await deriveCampaignPieces({ campaignId: c.id, apply: args.apply }));
+      results.push(
+        await deriveCampaignPieces({
+          campaignId: c.id,
+          apply: args.apply,
+          officeId: args.officeId ?? null,
+        }),
+      );
     } catch (err) {
       logger.error({ err, campaignId: c.id }, '[drive.piece-derive] campaign failed — continuing');
     }

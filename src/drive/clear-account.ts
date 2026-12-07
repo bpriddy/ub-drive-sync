@@ -197,7 +197,26 @@ export async function clearAccountComplete(opts: ClearAccountOptions): Promise<C
           driveStructureClassification: Prisma.JsonNull,
           driveBootstrapFiles: Prisma.JsonNull,
           driveLastRunAt: null,
+          driveForwardCursorAt: null,
         },
+      });
+      // Every drive's sync state too (D48), and each office's status
+      // documents; the offices' business fields stay, as the account's do.
+      await tx.accountDrive.updateMany({
+        where: { accountId: account.id },
+        data: {
+          bootstrapCursor: null,
+          bootstrapCompletedAt: null,
+          lastSyncedAt: null,
+          forwardCursorAt: null,
+          structureClassification: Prisma.JsonNull,
+          bootstrapFiles: Prisma.JsonNull,
+          lastRunAt: null,
+        },
+      });
+      await tx.accountOffice.updateMany({
+        where: { accountId: account.id },
+        data: { statusMarkdown: null, statusSensitiveMarkdown: null },
       });
     },
     { timeout: 120_000 },

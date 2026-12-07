@@ -12,6 +12,7 @@
  */
 
 import { prisma } from '../prisma';
+import { accountFolderIds } from '../drive/scope';
 import { log, rule } from '../scan/output';
 import { queryActivityWindow, foldEvents } from './activity';
 import { resolveActors } from './people';
@@ -55,12 +56,14 @@ export async function seedEditStats(args: {
   const daysBack = args.daysBack ?? 365;
   const windowDays = args.windowDays ?? 30;
 
+  // Every drive of each account (D48): its account_drives, or the legacy
+  // drive_folder_id of an account not yet moved.
   const accounts = await prisma.account.findMany({
     where: {
-      driveFolderId: { not: null },
+      OR: [{ driveFolderId: { not: null } }, { drives: { some: {} } }],
       ...(args.accountId ? { id: args.accountId } : {}),
     },
-    select: { id: true, name: true, driveFolderId: true },
+    select: { id: true, name: true },
   });
 
   const result: SeedEditStatsResult = { accounts: 0, windows: 0, events: 0, statRows: 0 };
@@ -74,7 +77,10 @@ export async function seedEditStats(args: {
     for (let offset = daysBack; offset > 0; offset -= windowDays) {
       const fromIso = new Date(now - offset * 86_400_000).toISOString();
       const toIso = new Date(now - Math.max(0, offset - windowDays) * 86_400_000).toISOString();
-      const events = await queryActivityWindow(account.driveFolderId!, fromIso, toIso);
+      const events = [];
+      for (const folderId of await accountFolderIds(account.id)) {
+        events.push(...(await queryActivityWindow(folderId, fromIso, toIso)));
+      }
       result.windows++;
       result.events += events.length;
       if (events.length === 0) continue;

@@ -52,6 +52,7 @@ vi.mock('../../scan/output', async (importOriginal) => ({
   log: m.log,
 }));
 
+import { withLegacyScope } from '../../__tests__/helpers/legacy-scope';
 import { runBackfill } from '../run';
 
 function file(n: number, modified: string): TraversedFile {
@@ -91,7 +92,7 @@ const LEGACY_COLUMN = {
 /** What a column read hands back: fresh objects. */
 const column = (v: unknown): unknown => JSON.parse(JSON.stringify(v));
 
-const CTX: EntityCtx = {
+const CTX: EntityCtx = withLegacyScope({
   type: 'account',
   id: 'acc-1',
   name: 'Acme',
@@ -115,7 +116,7 @@ const CTX: EntityCtx = {
   driveStructureClassification: null,
   reviewerEmail: null,
   reviewerStaffId: null,
-};
+});
 
 const ARGS: Args = {
   accountId: 'acc-1',
@@ -147,7 +148,7 @@ beforeEach(() => {
     fn.mockReset();
   }
   // loadEntity's ctx has no cache in it any more.
-  m.loadEntity.mockResolvedValue({ ...CTX });
+  m.loadEntity.mockResolvedValue(withLegacyScope({ ...CTX }));
   m.prisma.account.update.mockResolvedValue({});
   m.resolveAccountStructure.mockResolvedValue({
     attributor: {},
@@ -202,7 +203,7 @@ describe('bootstrap path — lazy cache read', () => {
   });
 
   it('resumes from the day after the cursor, and finishes on the last day', async () => {
-    m.loadEntity.mockResolvedValue({ ...CTX, driveBootstrapCursor: '2024-03-01' });
+    m.loadEntity.mockResolvedValue(withLegacyScope({ ...CTX, driveBootstrapCursor: '2024-03-01' }));
     m.prisma.account.findUnique.mockResolvedValue({ driveBootstrapFiles: column(V2_COLUMN) });
 
     const result = await runBackfill(ARGS);

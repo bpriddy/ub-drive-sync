@@ -1,6 +1,7 @@
 // Part of the scan core (src/scan/) — mode-agnostic batch machinery shared
 // by every driver (day-walk backfill today; the Activity forward driver next).
 import { prisma } from '../prisma';
+import { readCampaignRecords } from '../drive/record';
 import { extractText } from '../drive/extract';
 import {
   CONTENT_UNCHANGED_SKIP_REASON,
@@ -21,7 +22,6 @@ import {
 import {
   ACCOUNT_FIELD_WRITE,
   CAMPAIGN_FIELD_WRITE,
-  buildCampaignCurrentState,
   isNoOpChange,
   validateProposedValue,
   type AccountCurrentState,
@@ -231,6 +231,9 @@ export async function processBatch(
   const ideaCtx = ctx.accountFolderId
     ? createIdeaScanContext({
         accountExternalId: ctx.accountFolderId,
+        // Ideas are one pool per account: dedupe against every drive's (D48).
+        knownExternalIds: ctx.scope.drives.map((d) => d.folderId),
+        accountId: ctx.accountId,
         accountName: ctx.accountName,
         apply: infraWrites,
       })
@@ -1180,14 +1183,17 @@ export async function processBatch(
       existingIds.length > 0
         ? await prisma.campaign.findMany({ where: { id: { in: existingIds } } })
         : [];
+    // The scope's record of each campaign (D48): the office's, or the
+    // campaign's own for the global scope.
+    const records = await readCampaignRecords(existingRows, ctx.officeId);
     const stateByCampaignId = new Map<string, CampaignCurrentState>(
-      existingRows.map((c) => [c.id, buildCampaignCurrentState(c)]),
+      [...records].map(([id, r]) => [id, r.state]),
     );
     const statusMdByCampaignId = new Map<string, string | null>(
-      existingRows.map((c) => [c.id, c.statusMarkdown ?? null]),
+      [...records].map(([id, r]) => [id, r.statusMarkdown]),
     );
     const sensitiveMdByCampaignId = new Map<string, string | null>(
-      existingRows.map((c) => [c.id, c.statusSensitiveMarkdown ?? null]),
+      [...records].map(([id, r]) => [id, r.statusSensitiveMarkdown]),
     );
 
     for (const bucket of campaignBucketsList) {
@@ -1330,6 +1336,7 @@ export async function processBatch(
           entityType: 'account',
           accountId: ctx.accountId,
           campaignId: null,
+          officeId: ctx.officeId,
         });
         return Array.from(
           new Set(
@@ -1359,6 +1366,7 @@ export async function processBatch(
         entityType: distillEntityType,
         accountId: distillEntityType === 'account' ? target.entityId : ctx.accountId,
         campaignId: distillEntityType === 'campaign' ? target.entityId : null,
+        officeId: ctx.officeId,
       });
       // The other half of the partition: an account's pending set includes
       // every candidate's marked items, which are about campaigns that don't
@@ -1802,6 +1810,8 @@ export async function processBatch(
       if (!campaignTarget) {
         const row = await prisma.campaign.findUnique({ where: { id: pt.pieceCampaignId } });
         if (!row) continue;
+        // The scope's record of the campaign (D48).
+        const record = (await readCampaignRecords([row], ctx.officeId)).get(row.id)!;
         campaignTarget = {
           entityType: 'campaign',
           entityName: row.name,
@@ -1810,9 +1820,9 @@ export async function processBatch(
           campaignFolderId: row.driveFolderId,
           campaignFolderPath: null,
           accountState: ctx.accountState,
-          campaignState: buildCampaignCurrentState(row),
-          priorStatusMarkdown: row.statusMarkdown ?? null,
-          priorSensitiveMarkdown: row.statusSensitiveMarkdown ?? null,
+          campaignState: record.state,
+          priorStatusMarkdown: record.statusMarkdown,
+          priorSensitiveMarkdown: record.statusSensitiveMarkdown,
           observations: [],
           fileIds: new Set(),
         };

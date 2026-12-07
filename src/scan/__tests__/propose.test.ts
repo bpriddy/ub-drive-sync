@@ -38,6 +38,8 @@ function makeCtx(overrides: Partial<EntityCtx> = {}): EntityCtx {
     campaignName: null,
     reviewerEmail: 'reviewer@example.com',
     reviewerStaffId: 'staff-1',
+    officeId: null,
+    scope: { accountId: 'x', officeId: null, officeName: null, drives: [] },
     ...overrides,
   } as EntityCtx;
 }
@@ -189,6 +191,7 @@ describe('proposeTarget: re-propose guard', () => {
         entityType: 'campaign',
         accountId: 'acct-1',
         campaignId: 'camp-1',
+        officeId: null,
         property: 'budget',
         state: 'pending',
         // Past its expiry but not yet swept: no longer a card the reviewer can act on.
@@ -493,6 +496,7 @@ describe('proposeTarget: note exact-text guard', () => {
         entityType: 'campaign',
         accountId: 'acct-1',
         campaignId: 'camp-1',
+        officeId: null,
         state: 'pending',
         expiresAt: { gt: NOW },
       },

@@ -142,9 +142,13 @@ export const CUTOFF_SKEW_MS = 60_000;
  * Null before the first completed run, which leaves the gate with nothing to
  * match.
  */
-export async function gateCutoff(accountId: string): Promise<Date | null> {
+export async function gateCutoff(
+  accountId: string,
+  /** The scope's office (D48): only that scope's runs commit its rows. */
+  officeId: string | null = null,
+): Promise<Date | null> {
   const run = await prisma.driveSyncRun.findFirst({
-    where: { accountId, status: 'completed', completedAt: { not: null } },
+    where: { accountId, officeId, status: 'completed', completedAt: { not: null } },
     orderBy: { completedAt: 'desc' },
     select: { completedAt: true },
   });

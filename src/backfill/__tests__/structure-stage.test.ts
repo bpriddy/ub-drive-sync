@@ -43,6 +43,11 @@ vi.mock('../days', async (importActual) => ({
   ...(await importActual<typeof import('../days')>()),
   persistStructureCache: m.persist,
 }));
+// The per-drive cache write (D48), recorded as (accountId, cache).
+vi.mock('../../drive/scope', () => ({
+  persistDriveStructure: (accountId: string, _drive: unknown, cache: unknown) =>
+    m.persist(accountId, cache),
+}));
 vi.mock('../../scan/output', () => ({ log: vi.fn(), rule: (t: string) => t }));
 vi.mock('../../scan/timing', () => ({ timed: (_phase: string, fn: () => unknown) => fn() }));
 
@@ -92,6 +97,23 @@ function ctx(cache: StructureCache | null): EntityCtx {
     name: 'Account One',
     folderId: 'root-0',
     driveStructureClassification: cache,
+    officeId: null,
+    scope: {
+      accountId: 'acc-1',
+      officeId: null,
+      officeName: null,
+      drives: [
+        {
+          id: null,
+          folderId: 'root-0',
+          name: 'Account One',
+          bootstrapCursor: null,
+          bootstrapCompletedAt: null,
+          forwardCursorAt: null,
+          structureClassification: cache,
+        },
+      ],
+    },
   } as unknown as EntityCtx;
 }
 

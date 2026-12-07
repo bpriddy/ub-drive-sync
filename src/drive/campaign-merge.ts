@@ -315,13 +315,73 @@ async function applyCluster(
     sensitive: r.statusSensitiveMarkdown,
   }));
 
-  const merged = await mergeCampaignMarkdowns({
-    canonicalName: cluster.canonicalName,
-    accountName: account.name,
-    canonicalState,
-    scanDay,
-    variantMarkdowns,
+  // The global record merges with the global record only (D48); a cluster
+  // with no global markdown at all needs no merge call.
+  const merged = variantMarkdowns.some((v) => v.status || v.sensitive)
+    ? await mergeCampaignMarkdowns({
+        canonicalName: cluster.canonicalName,
+        accountName: account.name,
+        canonicalState,
+        scanDay,
+        variantMarkdowns,
+      })
+    : { status: canonicalRow.statusMarkdown, sensitive: canonicalRow.statusSensitiveMarkdown };
+
+  // Each office's record merges with the same office's only (D48): records
+  // of an office only one of the campaigns has move to the canonical; two
+  // or more are merged into one. Deleting the variants would otherwise
+  // cascade their offices' records away.
+  const officeRows = await prisma.campaignOffice.findMany({
+    where: { campaignId: { in: allIds } },
+    orderBy: { createdAt: 'asc' },
   });
+  const officePlans: Array<{
+    keep: (typeof officeRows)[number];
+    moveToCanonical: boolean;
+    merged: { status: string | null; sensitive: string | null } | null;
+  }> = [];
+  for (const officeId of new Set(officeRows.map((r) => r.officeId))) {
+    const rowsOfOffice = officeRows.filter((r) => r.officeId === officeId);
+    const keep = rowsOfOffice.find((r) => r.campaignId === cluster.canonicalId) ?? rowsOfOffice[0]!;
+    const withMarkdown = rowsOfOffice.filter((r) => r.statusMarkdown || r.statusSensitiveMarkdown);
+    const officeMerged =
+      withMarkdown.length > 1
+        ? await mergeCampaignMarkdowns({
+            canonicalName: cluster.canonicalName,
+            accountName: account.name,
+            canonicalState: {
+              ...buildCampaignCurrentState({
+                status: '',
+                budget: keep.budget,
+                awardedAt: keep.awardedAt,
+                liveAt: keep.liveAt,
+                endsAt: keep.endsAt,
+              }),
+              status: keep.status,
+            },
+            scanDay,
+            variantMarkdowns: rowsOfOffice.map((r) => ({
+              name: rows.find((c) => c.id === r.campaignId)?.name ?? r.campaignId,
+              status: r.statusMarkdown,
+              sensitive: r.statusSensitiveMarkdown,
+            })),
+          })
+        : null;
+    officePlans.push({
+      keep,
+      moveToCanonical: keep.campaignId !== cluster.canonicalId,
+      merged: officeMerged,
+    });
+  }
+  // A piece minted from a variant's folder takes that variant's office when
+  // it has exactly one (a piece has one office); otherwise it is global.
+  const officeOfVariant = new Map<string, string | null>();
+  for (const v of variantRows) {
+    const offices = [
+      ...new Set(officeRows.filter((r) => r.campaignId === v.id).map((r) => r.officeId)),
+    ];
+    officeOfVariant.set(v.id, offices.length === 1 ? offices[0]! : null);
+  }
 
   await prisma.$transaction(async (tx) => {
     // 1. Write merged markdown + bump drive_last_run_at on the canonical.
@@ -333,6 +393,30 @@ async function applyCluster(
         driveLastRunAt: new Date(),
       },
     });
+
+    // 1b. The offices' records (D48): merged into the kept row, which moves
+    //     to the canonical when only a variant had one for that office.
+    for (const plan of officePlans) {
+      await tx.campaignOffice.deleteMany({
+        where: {
+          campaignId: { in: allIds },
+          officeId: plan.keep.officeId,
+          id: { not: plan.keep.id },
+        },
+      });
+      await tx.campaignOffice.update({
+        where: { id: plan.keep.id },
+        data: {
+          ...(plan.moveToCanonical ? { campaignId: cluster.canonicalId } : {}),
+          ...(plan.merged
+            ? {
+                statusMarkdown: plan.merged.status,
+                statusSensitiveMarkdown: plan.merged.sensitive,
+              }
+            : {}),
+        },
+      });
+    }
 
     // 2. Redirect FKs. campaign_changes FIRST (NOT NULL blocks the delete).
     await tx.campaignChange.updateMany({
@@ -388,6 +472,7 @@ async function applyCluster(
       const piece = await tx.campaignPiece.create({
         data: {
           campaignId: cluster.canonicalId,
+          officeId: officeOfVariant.get(v.id) ?? null,
           name: v.name,
           driveFolderId: v.driveFolderId,
           driveFolderUrl: v.driveFolderUrl,
@@ -573,6 +658,11 @@ export async function runCampaignMerge(
   // fresh from the DB each run, so dropping the cache is safe — the next
   // chunk re-gathers + re-classifies and picks the pieces up as anchors.
   if (opts.apply && variantsMergedCount > 0) {
+    // Every drive of the account caches its own (D48).
+    await prisma.accountDrive.updateMany({
+      where: { accountId: account.id },
+      data: { structureClassification: Prisma.JsonNull, bootstrapFiles: Prisma.JsonNull },
+    });
     await prisma.account.update({
       where: { id: account.id },
       data: {

@@ -23,8 +23,49 @@ vi.mock('../../prisma', () => ({
 }));
 vi.mock('../../drive/client', () => ({ getFileMetadata: m.getFileMetadata }));
 vi.mock('../../drive/notify', () => ({ notifyReviewers: vi.fn() }));
+// The account's one legacy drive (D48): its state on the account row, so the
+// cursor still lands on prisma.account.update.
+vi.mock('../../drive/scope', () => ({
+  scopeLabel: () => 'global',
+  loadScope: async (accountId: string) => {
+    const a = (await m.findAccount({ where: { id: accountId } })) as {
+      name: string;
+      driveFolderId: string | null;
+      driveBootstrapCompletedAt: Date | null;
+      driveForwardCursorAt: Date | null;
+    };
+    return {
+      accountId,
+      officeId: null,
+      officeName: null,
+      drives: a.driveFolderId
+        ? [
+            {
+              id: null,
+              folderId: a.driveFolderId,
+              name: a.name,
+              bootstrapCursor: null,
+              bootstrapCompletedAt: a.driveBootstrapCompletedAt,
+              forwardCursorAt: a.driveForwardCursorAt,
+              structureClassification: null,
+            },
+          ]
+        : [],
+    };
+  },
+  persistDriveForwardCursor: (accountId: string, _drive: unknown, at: Date) =>
+    m.updateAccount({
+      where: { id: accountId },
+      data: { driveForwardCursorAt: at, driveLastSyncedAt: new Date() },
+    }),
+}));
 vi.mock('../../backfill/entity', () => ({
-  loadEntity: vi.fn(async () => ({ name: 'Account One', accountId: 'acc-1', folderId: 'root-1' })),
+  loadEntity: vi.fn(async () => ({
+    name: 'Account One',
+    accountId: 'acc-1',
+    folderId: 'root-1',
+    scope: { drives: [{ folderId: 'root-1' }] },
+  })),
 }));
 vi.mock('../../backfill/structure-stage', () => ({
   resolveAccountStructure: vi.fn(async () => ({

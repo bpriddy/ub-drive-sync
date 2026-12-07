@@ -96,6 +96,8 @@ function ctx(over: Partial<EntityCtx> = {}): EntityCtx {
     campaignState: null,
     statusMarkdown: null,
     statusSensitiveMarkdown: null,
+    officeId: null,
+    scope: { accountId: 'x', officeId: null, officeName: null, drives: [] },
     ...over,
   } as EntityCtx;
 }

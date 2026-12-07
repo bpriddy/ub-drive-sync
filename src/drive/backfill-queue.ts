@@ -165,6 +165,8 @@ async function reclaimStaleRunning(): Promise<number> {
 async function claimNext(): Promise<{
   id: string;
   accountId: string;
+  /** The scope's office (D48); null: the account's global drives. */
+  officeId: string | null;
   mode: string;
   attempts: number;
   allRemaining: boolean;
@@ -198,6 +200,7 @@ async function claimNext(): Promise<{
       select: {
         id: true,
         accountId: true,
+        officeId: true,
         mode: true,
         attempts: true,
         allRemaining: true,
@@ -268,6 +271,7 @@ type ContinuationOutcome = 'triggered' | 'row_write_failed' | 'trigger_failed' |
 async function scheduleContinuation(
   parentRequestId: string,
   accountId: string,
+  officeId: string | null,
   mode: string,
 ): Promise<ContinuationOutcome> {
   const project = config.GCP_PROJECT_ID;
@@ -295,6 +299,7 @@ async function scheduleContinuation(
     const created = await prisma.driveSyncRun.create({
       data: {
         accountId,
+        officeId,
         mode,
         allRemaining: true,
         requestedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
@@ -378,6 +383,7 @@ type ProcessOutcome =
 async function processOne(req: {
   id: string;
   accountId: string;
+  officeId: string | null;
   mode: string;
   attempts: number;
   allRemaining: boolean;
@@ -422,9 +428,15 @@ async function processOne(req: {
     // forward rows drain the Activity window (propose for review).
     const result =
       req.mode === 'forward'
-        ? await runForward({ accountId: req.accountId, syncRunId: req.id, captureLog })
+        ? await runForward({
+            accountId: req.accountId,
+            officeId: req.officeId,
+            syncRunId: req.id,
+            captureLog,
+          })
         : await runBackfill({
             accountId: req.accountId,
+            officeId: req.officeId,
             newestFirst: false,
             outputPath: null,
             structureOnly: false,
@@ -499,7 +511,7 @@ async function processOne(req: {
     // the cold-started successor with nothing to do.
     let continuationFired = false;
     if (completedPersisted && req.allRemaining && !result.bootstrapCompleted) {
-      const cont = await scheduleContinuation(req.id, req.accountId, req.mode);
+      const cont = await scheduleContinuation(req.id, req.accountId, req.officeId, req.mode);
       // Only a successfully TRIGGERED successor justifies breaking the
       // drain loop (racing it would starve the cold successor). On
       // 'trigger_failed' the pending row exists but no successor is

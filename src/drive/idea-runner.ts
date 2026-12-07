@@ -17,6 +17,7 @@
  */
 
 import { prisma } from '../prisma';
+import { accountFolderIds } from './scope';
 import { logger } from '../logger';
 import { traverseFolder } from './traversal';
 import { gatherFolders } from './structure';
@@ -410,11 +411,14 @@ export async function resolveIdeaTarget(args: {
           where: args.accountId
             ? { id: args.accountId }
             : { name: { contains: args.accountName!, mode: 'insensitive' } },
-          select: { id: true, name: true, driveFolderId: true },
+          select: { id: true, name: true },
         })
       : null;
   if (!account) throw new Error('account not found — pass --account-name or --account-id');
-  if (!account.driveFolderId) throw new Error(`account "${account.name}" has no drive_folder_id`);
+  // Its first drive (D48): ideas carry a drive's folder id, and UB resolves
+  // the account from any of its drives.
+  const driveFolderId = (await accountFolderIds(account.id))[0];
+  if (!driveFolderId) throw new Error(`account "${account.name}" has no drive`);
 
   // Target by campaign name → its folder; else by explicit --folder-id.
   if (args.campaignName) {
@@ -428,7 +432,7 @@ export async function resolveIdeaTarget(args: {
         folderId: campaign.driveFolderId,
         folderLabel: `${account.name} / ${campaign.name}`,
         accountName: account.name,
-        accountExternalId: account.driveFolderId,
+        accountExternalId: driveFolderId,
         campaignExternalId: campaign.driveFolderId,
       };
     }
@@ -440,7 +444,7 @@ export async function resolveIdeaTarget(args: {
       { accountName: account.name, campaignName: args.campaignName },
       '[drive.idea-runner] no campaign row — searching Drive folders by name',
     );
-    const folders = await gatherFolders(account.driveFolderId, account.name);
+    const folders = await gatherFolders(driveFolderId, account.name);
     const needle = args.campaignName.toLowerCase();
     const match = folders
       .filter((f) => f.name.toLowerCase().includes(needle))
@@ -454,7 +458,7 @@ export async function resolveIdeaTarget(args: {
       folderId: match.id,
       folderLabel: `${account.name} / ${match.name}`,
       accountName: account.name,
-      accountExternalId: account.driveFolderId,
+      accountExternalId: driveFolderId,
       campaignExternalId: match.id,
     };
   }
@@ -464,7 +468,7 @@ export async function resolveIdeaTarget(args: {
       folderId: args.folderId,
       folderLabel: `${account.name} / (folder ${args.folderId})`,
       accountName: account.name,
-      accountExternalId: account.driveFolderId,
+      accountExternalId: driveFolderId,
       campaignExternalId: args.folderId,
     };
   }

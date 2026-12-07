@@ -11,13 +11,13 @@ import { log, rule, fmtMs, setOutputFile, getLogCapture, setLogCapture } from '.
 import { resetPhaseTimer, printPhaseSummary, timed } from '../scan/timing';
 import { loadEntity } from './entity';
 import { gatherFilesAuto, gatherFilesRecursive } from './discovery';
+import { groupFilesByDate, type DayBucket } from './days';
 import {
-  groupFilesByDate,
-  persistCursor,
-  persistBootstrapFilesCache,
-  loadBootstrapFilesCache,
-  type DayBucket,
-} from './days';
+  loadDriveFiles,
+  persistDriveCursor,
+  persistDriveFiles,
+  type ScopeDrive,
+} from '../drive/scope';
 import type { CampaignNameDirectory } from '../scan/batch-types';
 import { processBatch } from '../scan/process-batch';
 import { runStructureOnly } from './structure-mode';
@@ -173,56 +173,86 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
   // path uses it — structure-only returned above and the forward driver
   // re-gathers every run.
   log(rule('Discover files'));
-  let allFiles: TraversedFile[];
-  let activeDates: DayBucket[];
-  const cachedFiles = await timed('files_cache_load', () => loadBootstrapFilesCache(ctx.accountId));
-  if (cachedFiles) {
-    log(
-      `  ✓ Files cache HIT  (${cachedFiles.files.length} files, ${cachedFiles.activeDates.length} active days)`,
+  // One timeline over the scope's drives (D48): each drive's file list is
+  // gathered (or read from its own cache) and the lists are bucketed into
+  // days together. A campaign scan walks the campaign's folder, with the
+  // scope's first drive holding its cursor and cache, as the account did.
+  const firstDrive = ctx.scope.drives[0];
+  if (!firstDrive) throw new Error(`Account ${ctx.accountId} has no drive in this scope`);
+  // A drive whose backfill is done is forward sync's from then on: its later
+  // edits are not read again here when another drive of the scope is added.
+  const sources =
+    ctx.type === 'account'
+      ? ctx.scope.drives
+          .filter((drive) => !drive.bootstrapCompletedAt)
+          .map((drive) => ({ drive, folderId: drive.folderId, label: drive.name }))
+      : [{ drive: firstDrive, folderId: ctx.folderId, label: ctx.name }];
+  const driveOfFile = new Map<string, ScopeDrive>();
+  const allFiles: TraversedFile[] = [];
+  for (const src of sources) {
+    if (sources.length > 1) log(`  Drive: ${src.label}`);
+    const cachedFiles = await timed('files_cache_load', () =>
+      loadDriveFiles(ctx.accountId, src.drive),
     );
-    log(`    Skipping ~3 min file discovery + grouping.`);
-    allFiles = cachedFiles.files;
-    activeDates = cachedFiles.activeDates;
-  } else {
-    allFiles = await timed('file_discovery', () =>
-      gatherFilesAuto(ctx.folderId, ctx.name, args.newestFirst),
-    );
-    // Campaign scans also gather each piece's folder, tagging files with
-    // their piece. Piece-tagged copies WIN on id collision (a piece folder
-    // nested inside the campaign root would otherwise double-count).
-    if (piecesById.size > 0) {
-      const byId = new Map(allFiles.map((f) => [f.id, f]));
-      for (const [pieceId, info] of piecesById) {
-        const pieceFiles = await timed('file_discovery', () =>
-          gatherFilesRecursive(info.driveFolderId, `${ctx.name} · ${info.name}`, args.newestFirst),
-        );
-        for (const f of pieceFiles) byId.set(f.id, { ...f, pieceId });
+    let files: TraversedFile[];
+    if (cachedFiles) {
+      log(
+        `  ✓ Files cache HIT  (${cachedFiles.files.length} files, ${cachedFiles.activeDates.length} active days)`,
+      );
+      files = cachedFiles.files;
+    } else {
+      files = await timed('file_discovery', () =>
+        gatherFilesAuto(src.folderId, src.label, args.newestFirst),
+      );
+      // Campaign scans also gather each piece's folder, tagging files with
+      // their piece. Piece-tagged copies WIN on id collision (a piece folder
+      // nested inside the campaign root would otherwise double-count).
+      if (piecesById.size > 0) {
+        const byId = new Map(files.map((f) => [f.id, f]));
+        for (const [pieceId, info] of piecesById) {
+          const pieceFiles = await timed('file_discovery', () =>
+            gatherFilesRecursive(
+              info.driveFolderId,
+              `${ctx.name} · ${info.name}`,
+              args.newestFirst,
+            ),
+          );
+          for (const f of pieceFiles) byId.set(f.id, { ...f, pieceId });
+        }
+        files = Array.from(byId.values());
+        log(`  + piece folders gathered (${piecesById.size}) → total ${files.length} files`);
       }
-      allFiles = Array.from(byId.values());
-      log(`  + piece folders gathered (${piecesById.size}) → total ${allFiles.length} files`);
+      log(`  Files in folder: ${files.length}`);
+      // Persist for chunks 2..N (freed when the drive's bootstrap completes).
+      if (!args.dryrun && files.length > 0) {
+        await persistDriveFiles(ctx.accountId, src.drive, {
+          files,
+          activeDates: groupFilesByDate(files),
+        });
+        log(`  ✓ Files cache WRITTEN  (${files.length} files)`);
+      }
     }
-    log(`  Total files in folder: ${allFiles.length}`);
-    // Nothing-to-do exits report bootstrapCompleted: TRUE — an empty
-    // drive is trivially bootstrapped. Returning false here made an
-    // all_remaining queue row fire a continuation, which hit the same
-    // empty result and fired another: an unbounded self-triggering
-    // Job chain until a human noticed.
-    if (allFiles.length === 0) {
-      log('  Nothing to do. Exiting.');
-      return { ...emptyResult(), bootstrapCompleted: true };
+    for (const f of files) {
+      if (driveOfFile.has(f.id)) continue;
+      driveOfFile.set(f.id, src.drive);
+      allFiles.push(f);
     }
-
-    activeDates = groupFilesByDate(allFiles);
-    if (args.newestFirst) activeDates.reverse();
-    if (activeDates.length === 0) {
-      log('  No files have modifiedTime — nothing to scan. Exiting.');
-      return { ...emptyResult(), bootstrapCompleted: true };
-    }
-    // Persist for chunks 2..N.
-    if (!args.dryrun) {
-      await persistBootstrapFilesCache(ctx.accountId, { files: allFiles, activeDates });
-      log(`  ✓ Files cache WRITTEN  (${allFiles.length} files)`);
-    }
+  }
+  log(`  Total files: ${allFiles.length}`);
+  // Nothing-to-do exits report bootstrapCompleted: TRUE — an empty
+  // drive is trivially bootstrapped. Returning false here made an
+  // all_remaining queue row fire a continuation, which hit the same
+  // empty result and fired another: an unbounded self-triggering
+  // Job chain until a human noticed.
+  if (allFiles.length === 0) {
+    log('  Nothing to do. Exiting.');
+    return { ...emptyResult(), bootstrapCompleted: true };
+  }
+  const activeDates: DayBucket[] = groupFilesByDate(allFiles);
+  if (args.newestFirst) activeDates.reverse();
+  if (activeDates.length === 0) {
+    log('  No files have modifiedTime — nothing to scan. Exiting.');
+    return { ...emptyResult(), bootstrapCompleted: true };
   }
   log(
     `  Active days: ${activeDates.length}  (${activeDates[0]!.date} → ${activeDates[activeDates.length - 1]!.date})`,
@@ -257,12 +287,29 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
 
   let scansDone = 0;
   let filesProcessed = 0;
+  // Each drive keeps its own cursor (D48). A file is pending while its day
+  // is past its drive's cursor, so a drive linked later still has its whole
+  // history read, and no day is read twice.
   const effectiveCursor: string | null = ctx.driveBootstrapCursor;
   const initialCursor = effectiveCursor;
-  log(
-    `  Cursor (accounts.drive_bootstrap_cursor): ${effectiveCursor ?? 'none — starting from earliest active day'}`,
-  );
+  for (const src of sources) {
+    log(
+      `  Cursor (${src.label}): ${src.drive.bootstrapCursor ?? 'none — starting from earliest active day'}`,
+    );
+  }
   log('');
+  const pendingFiles = (d: DayBucket): TraversedFile[] =>
+    d.files.filter((f) => {
+      const cursor = driveOfFile.get(f.id)?.bootstrapCursor ?? null;
+      return !cursor || d.date > cursor;
+    });
+  const firstPendingDay = (): DayBucket | undefined => {
+    for (const d of activeDates) {
+      const files = pendingFiles(d);
+      if (files.length > 0) return { date: d.date, files };
+    }
+    return undefined;
+  };
 
   let finalCursor: string | null = effectiveCursor;
   let bootstrapCompleted = false;
@@ -270,15 +317,21 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
   // skips the historical day-walk entirely.
   const nextDay = args.flat
     ? { date: new Date().toISOString().slice(0, 10), files: activeDates.flatMap((d) => d.files) }
-    : activeDates.find((d) => !effectiveCursor || d.date > effectiveCursor);
+    : firstPendingDay();
   if (!nextDay) {
     log(rule(`No active days past ${effectiveCursor ?? '(start)'} — bootstrap caught up`));
     bootstrapCompleted = true;
     // Persist the completion flag even when no day was processed —
     // signals to the queue and UI that bootstrap is done. Cursor stays
     // at the last processed day (or null if the drive was empty).
-    if (!args.dryrun && effectiveCursor) {
-      await timed('persist_cursor', () => persistCursor(ctx.accountId, effectiveCursor, true));
+    if (!args.dryrun) {
+      const today = new Date().toISOString().slice(0, 10);
+      for (const src of sources) {
+        if (src.drive.bootstrapCompletedAt) continue;
+        await timed('persist_cursor', () =>
+          persistDriveCursor(ctx.accountId, src.drive, src.drive.bootstrapCursor ?? today, true),
+        );
+      }
     }
   } else {
     log(
@@ -335,7 +388,9 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
       // D2 (#38): candidate insights assembled from the distilled output.
       // In-memory only — the acceptance surface until D4 persists them.
       if (result.candidates.length > 0) {
-        log(`     candidates: ${result.candidates.length} insight candidate(s) (not persisted — D2)`);
+        log(
+          `     candidates: ${result.candidates.length} insight candidate(s) (not persisted — D2)`,
+        );
         for (const c of result.candidates) {
           const scope =
             c.entityType === 'account'
@@ -403,9 +458,7 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
         }
         log(`     ✓ ${ops.length} op(s) in ${fmtMs(Date.now() - reconcileStart)}`);
       } catch (err) {
-        log(
-          `     ⚠ reconcile skipped: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        log(`     ⚠ reconcile skipped: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -439,8 +492,19 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
     // Was this the last active day? If so, bootstrap is complete after
     // this chunk — mark it. The find returns the FIRST date strictly
     // greater than nextDay.date; if there isn't one, we're done.
-    const followUpDay = activeDates.find((d) => d.date > nextDay.date);
-    bootstrapCompleted = !followUpDay;
+    // Every drive has now passed this day. One is done when none of its
+    // files is on a later day; the scope is done when every drive is.
+    // Only a file still pending (past its drive's cursor) counts; decided
+    // before any cursor moves.
+    const laterFor = (drive: ScopeDrive): boolean =>
+      activeDates.some(
+        (d) =>
+          d.date > nextDay.date &&
+          (!drive.bootstrapCursor || d.date > drive.bootstrapCursor) &&
+          d.files.some((f) => driveOfFile.get(f.id) === drive),
+      );
+    const doneByDrive = new Map(sources.map((src) => [src.drive, !laterFor(src.drive)]));
+    bootstrapCompleted = [...doneByDrive.values()].every(Boolean);
 
     // Persist the cursor. NO try/catch — failure must propagate. With
     // only one day per chunk, swallowing here would leave the row
@@ -450,9 +514,13 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
     // data — only the cursor stamp, which the next chunk will redo
     // from the same starting point.
     if (!args.dryrun) {
-      await timed('persist_cursor', () =>
-        persistCursor(ctx.accountId, nextDay.date, bootstrapCompleted),
-      );
+      for (const src of sources) {
+        const cursor = src.drive.bootstrapCursor;
+        const ymd = cursor && cursor > nextDay.date ? cursor : nextDay.date;
+        await timed('persist_cursor', () =>
+          persistDriveCursor(ctx.accountId, src.drive, ymd, doneByDrive.get(src.drive)!),
+        );
+      }
     }
   }
 

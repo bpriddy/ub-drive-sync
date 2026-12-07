@@ -5,6 +5,12 @@
 export interface Args {
   accountId?: string;
   campaignId?: string;
+  /**
+   * The office whose drives an account scan walks (D48); null or absent: the
+   * account's global drives. --office-id on the CLI; the queue row's
+   * office_id in queue mode.
+   */
+  officeId?: string | null;
   newestFirst: boolean;
   outputPath: string | null;
   /** Stage 1: resolve + print the structure entity map, then exit. */
@@ -105,6 +111,8 @@ export function parseArgs(argv: string[]): Args {
   };
   if (accountId) out.accountId = accountId;
   if (campaignId) out.campaignId = campaignId;
+  const officeId = get('--office-id');
+  if (officeId) out.officeId = officeId;
 
   const concurrencyRaw = get('--concurrency');
   if (concurrencyRaw !== undefined) {

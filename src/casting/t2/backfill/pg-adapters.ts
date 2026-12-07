@@ -42,7 +42,12 @@ export class PgAccountReader implements AccountReader {
 
   async driveRoot(accountId: string): Promise<string | null> {
     const rows = await this.db.$queryRaw<Array<{ driveFolderId: string | null }>>(Prisma.sql`
-      SELECT drive_folder_id AS "driveFolderId" FROM accounts WHERE id = ${accountId}::uuid
+      SELECT COALESCE(
+        (SELECT d.drive_folder_id FROM account_drives d
+          WHERE d.account_id = a.id ORDER BY d.created_at LIMIT 1),
+        a.drive_folder_id
+      ) AS "driveFolderId"
+      FROM accounts a WHERE a.id = ${accountId}::uuid
     `);
     return rows[0]?.driveFolderId ?? null;
   }

@@ -193,7 +193,12 @@ describe('gateCutoff', () => {
     const cutoff = await gateCutoff('acct-1');
     expect(cutoff).toEqual(new Date(Date.parse('2026-10-20T12:00:00.000Z') - CUTOFF_SKEW_MS));
     expect(findFirst).toHaveBeenCalledWith({
-      where: { accountId: 'acct-1', status: 'completed', completedAt: { not: null } },
+      where: {
+        accountId: 'acct-1',
+        officeId: null,
+        status: 'completed',
+        completedAt: { not: null },
+      },
       orderBy: { completedAt: 'desc' },
       select: { completedAt: true },
     });
