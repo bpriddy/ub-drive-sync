@@ -12,8 +12,9 @@
  * This lists each account's Drive tree — listing only: no extraction, no
  * LLM — and writes one row per file that has no snapshot, or whose name,
  * path, mime type or modified time differs from its latest one, or whose
- * latest one has no created_time. Unchanged files get no row, so a re-run is a
- * no-op.
+ * latest one has no created_time, or whose nearest campaign or piece folder
+ * above it names a campaign other than the one on its latest row. Unchanged files get
+ * no row, so a re-run is a no-op.
  *
  * The listing is the flat one (drive/subtree.ts) for any root inside a
  * shared drive: about one files.list call per 1000 items of the drive, not
@@ -36,6 +37,18 @@
  * the unchanged-content gate, which both key on that skip_reason. After it the
  * latest row has a created_time and the file is unchanged again, so a re-run
  * writes nothing.
+ *
+ * campaign_changed: the campaign is read from the folders NOW, not from the
+ * latest row, so a campaign that gets its drive_folder_id after its files were
+ * indexed picks them up on the next run (null → id), and a folder that moves
+ * to another campaign follows (id → other). It never fires id → null:
+ * campaign_id on a scan row can come from the structure classifier (an
+ * LLM-claimed existing campaign) or from the scan's own scope, neither of which
+ * a listing can see, so "no campaign folder above the file" is not evidence
+ * that the attribution is wrong. The catch-up adds or corrects a folder
+ * attribution; it never removes one. It costs one row per file under the
+ * folder, once: the new row carries the campaign, so the next run finds it
+ * equal and writes nothing.
  *
  * v1 left a trap in the path comparison. Its full sync scanned each account
  * from the account root, then each campaign folder again rooted at the
@@ -83,7 +96,13 @@ export interface LatestSnapshot {
 }
 
 export type RefreshReason =
-  'unindexed' | 'renamed' | 'moved' | 'modified' | 'mime_changed' | 'created_time_missing';
+  | 'unindexed'
+  | 'renamed'
+  | 'moved'
+  | 'modified'
+  | 'mime_changed'
+  | 'campaign_changed'
+  | 'created_time_missing';
 
 /**
  * A row a v1 campaign scan wrote: its path is rooted at the campaign's name,
@@ -99,16 +118,25 @@ export function isLegacyCampaignRow(
 /**
  * Why this file needs a new index row, or null when its latest snapshot
  * already describes it. Name first: a rename is what file search misses.
- * `created_time_missing` comes last: a row written for any other reason
- * carries the created_time already.
+ * `campaign_changed` is the last real difference. `created_time_missing`
+ * comes after everything: it is a one-off backfill, and a row written for any
+ * other reason carries the created_time already.
  *
  * `accountRootedPath` stands in for `latest.path` in the move check: the
  * account-rooted path of the same v1 run, for a legacy campaign row.
+ *
+ * `campaignId` is the campaign whose folder the file sits under NOW
+ * (nearestCampaignId), NULL when there is none. A non-null value that differs
+ * from the latest row's campaign_id (null → id, id → other) is
+ * `campaign_changed`. NULL, or `undefined` (not computed), never is: a row's
+ * campaign may come from the classifier or the scan scope, which the listing
+ * cannot see, so a missing folder does not remove it.
  */
 export function snapshotRefreshReason(
   file: TraversedFile,
   latest: LatestSnapshot | undefined,
   accountRootedPath?: string,
+  campaignId?: string | null,
 ): RefreshReason | null {
   if (!latest) return 'unindexed';
   if (latest.name !== file.name) return 'renamed';
@@ -116,6 +144,9 @@ export function snapshotRefreshReason(
   const driveModified = file.modifiedTime ? new Date(file.modifiedTime).getTime() : null;
   if ((latest.modifiedTime?.getTime() ?? null) !== driveModified) return 'modified';
   if ((latest.mimeType ?? null) !== file.mimeType) return 'mime_changed';
+  if (campaignId && (latest.campaignId ?? null) !== campaignId) {
+    return 'campaign_changed';
+  }
   // `== null` also covers a row object built without the field. A listing with
   // no usable createdTime cannot fill the gap, so it must not select the file
   // (it would be selected again on every run).
@@ -185,6 +216,7 @@ function emptyCounts(): RefreshCounts {
       moved: 0,
       modified: 0,
       mime_changed: 0,
+      campaign_changed: 0,
       created_time_missing: 0,
     },
     legacyNormalized: 0,
@@ -221,6 +253,7 @@ function describeCounts(c: RefreshCounts, confirm: boolean): string {
   return (
     `${rows} (unindexed ${r.unindexed}, renamed ${r.renamed}, moved ${r.moved}, ` +
     `modified ${r.modified}, mime_changed ${r.mime_changed}, ` +
+    `campaign_changed ${r.campaign_changed}, ` +
     `created_time_missing ${r.created_time_missing}); ` +
     `legacy campaign rows: ${c.legacyNormalized} normalized, ${c.legacyUnresolved} unresolved` +
     (c.writeFailures > 0 ? `; ${c.writeFailures} write failure(s) [${failures}]` : '')
@@ -445,7 +478,9 @@ export async function refreshFileSnapshots(args: {
         if (accountRootedPath === undefined) counts.legacyUnresolved++;
         else counts.legacyNormalized++;
       }
-      const reason = snapshotRefreshReason(file, latest, accountRootedPath);
+      // Once per file: the reason compares it, the row below carries it.
+      const campaignId = nearestCampaignId(file, listing.parentOf, campaignByFolderId);
+      const reason = snapshotRefreshReason(file, latest, accountRootedPath, campaignId);
       if (!reason) continue;
       counts.rowsPlanned++;
       counts.byReason[reason]++;
@@ -455,7 +490,7 @@ export async function refreshFileSnapshots(args: {
           syncRunId: null,
           scope: {
             accountId: account.id,
-            campaignId: nearestCampaignId(file, listing.parentOf, campaignByFolderId),
+            campaignId,
           },
           file,
           wasExtracted: false,

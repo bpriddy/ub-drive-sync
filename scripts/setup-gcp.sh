@@ -163,8 +163,9 @@ for ENV in "${ENVS[@]}"; do
 done
 
 # ── Casting job (casting staffing maintenance, docs/casting-pipeline.md §7) ──
-# Provisioned deliberately here, because the Deploy workflow only UPDATES it
-# and never creates it. Only for the live environment: os-test-491819 is UB
+# Provisioned deliberately here, because the Deploy workflow only rolls its
+# image (and command) and never creates it or touches its config. Only for
+# the live environment: os-test-491819 is UB
 # production and keeps the -dev names (D37). The job starts as an inert shell:
 # a public placeholder image, no CASTING_JOB_ACCOUNT_IDS (job-main refuses to
 # run without it), CASTING_JOB_APPLY=false and no CASTING_T3_* variables, so
@@ -189,6 +190,7 @@ else
     --memory=2Gi --cpu=1 \
     --quiet
   echo "   created. The next Deploy of this repo puts the real image and command on it."
+  echo "   Its env (account list, CASTING_JOB_APPLY, ...) and secrets are set on the job by hand; Deploy never touches them."
 fi
 
 # ── Cloud Build service account permissions ──────────────────────────────────
