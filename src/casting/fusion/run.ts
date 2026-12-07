@@ -54,6 +54,8 @@ export interface FusionOptions {
   /** The run date. The only clock the stage sees; it decides who is "current". */
   today: Date;
   chunkSize?: number | undefined;
+  /** The agency's own names for the role rules (`CASTING_AGENCY_NAMES`); default none. */
+  agencyNames?: readonly string[] | undefined;
 }
 
 export interface FusionAccountReport {
@@ -130,6 +132,7 @@ export async function runFusion(deps: FusionDeps, options: FusionOptions): Promi
         campaigns: catalog.campaigns,
         pieces: catalog.pieces,
         staff,
+        agencyNames: options.agencyNames,
         activityStartByAccount: new Map([[accountId, horizon]]),
       });
 

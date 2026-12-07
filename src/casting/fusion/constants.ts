@@ -17,7 +17,13 @@ import type { EvidenceSource } from './vocab';
  * the output is rolled up into `staff_accounts` / `staff_campaigns` (rollup.ts)
  * instead of `experience`. The version is the `build_version` of those rows.
  */
-export const FUSION_VERSION = 'fusion-v4';
+/**
+ * fusion-v5: the formula unchanged. (1) fuse() reads each row's role from its raw title
+ * with the current role rules instead of the stored `role_norm`; (2) the rollup folds a
+ * person's role-less rows into their specific-role rows on the same account / campaign.
+ * Labels ("Account", the agency's own name) read as role-less, not `other`.
+ */
+export const FUSION_VERSION = 'fusion-v5';
 /** `source` of every row this stage writes; it never touches a `manual` row. */
 export const STAFF_WORK_SOURCE = 'drive_casting' as const;
 /** `sync_runs.source` of an apply run. [VERIFY: no CHECK on sync_runs.source; the D3 record needs a line for it.] */

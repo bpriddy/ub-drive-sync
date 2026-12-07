@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeRole } from '../role-normalizer';
+import { normalizeRole, parseAgencyNames } from '../role-normalizer';
 import { ROLE_NORMS, SENIORITIES, type RoleNorm, type Seniority } from '../vocab';
 
 type Row = [raw: string, role: RoleNorm, seniority: Seniority | null];
@@ -171,7 +171,6 @@ describe('normalizeRole: extended titles', () => {
       'Talent Manager',
       'Business Lead',
       'Creative',
-      'Account',
       'Operations',
       'Client Partner',
       'Product Owner',
@@ -205,8 +204,8 @@ describe('normalizeRole: extended titles', () => {
     });
   });
 
-  it('a bare Account is too vague to place and stays `other`', () => {
-    expect(normalizeRole('Account')).toMatchObject({ roleNorm: 'other', reason: 'unmapped' });
+  it('a bare Account is a label (a list header), not a role: null, not `other`', () => {
+    expect(normalizeRole('Account')).toEqual({ roleNorm: null, seniority: null, reason: 'label' });
   });
 
   it('Production in a longer title does not become a producer', () => {
@@ -375,5 +374,90 @@ describe('normalizeRole: unknown, multiple and empty', () => {
       expect(ROLE_NORMS as readonly string[]).toContain(r.roleNorm);
       if (r.seniority !== null) expect(SENIORITIES as readonly string[]).toContain(r.seniority);
     }
+  });
+});
+
+describe('normalizeRole: labels and the agency name (CASTING_AGENCY_NAMES)', () => {
+  const agencyNames = ['Northwind'];
+
+  it('a bare label is null with reason `label`, not `other`', () => {
+    for (const raw of ['Account', 'ACCOUNT', 'Contact', 'Team', 'Account:', ' contact ']) {
+      expect(normalizeRole(raw)).toEqual({ roleNorm: null, seniority: null, reason: 'label' });
+    }
+  });
+
+  it('a label inside a real title is not a label', () => {
+    expect(normalizeRole('Account Director').roleNorm).toBe('account_director');
+    expect(normalizeRole('Account Manager').roleNorm).toBe('account_manager');
+    expect(normalizeRole('Team Lead')).toMatchObject({ roleNorm: 'other', reason: 'unmapped' });
+    expect(normalizeRole('Contact Center Manager').roleNorm).toBe('other');
+  });
+
+  it('"Production" in the same header lists is still a producer', () => {
+    expect(normalizeRole('Production')).toMatchObject({ roleNorm: 'producer', reason: 'mapped' });
+  });
+
+  it('the agency name alone is a label, in any case and spacing', () => {
+    for (const raw of ['Northwind', 'NORTHWIND', ' northwind ']) {
+      expect(normalizeRole(raw, { agencyNames })).toEqual({
+        roleNorm: null,
+        seniority: null,
+        reason: 'label',
+      });
+    }
+  });
+
+  it('"<Agency> Lead" is the account lead seat: the same answer as "Account Lead"', () => {
+    const want = normalizeRole('Account Lead');
+    expect(want).toMatchObject({ roleNorm: 'account_director', seniority: 'lead' });
+    for (const raw of ['NORTHWIND LEAD', 'Northwind Lead', 'northwind lead']) {
+      expect(normalizeRole(raw, { agencyNames })).toEqual(want);
+    }
+  });
+
+  it('several names, and a name with punctuation, all work', () => {
+    const names = ['Northwind', 'Northwind & Co.'];
+    expect(normalizeRole('Northwind & Co. Lead', { agencyNames: names }).roleNorm).toBe(
+      'account_director',
+    );
+    expect(normalizeRole('Northwind Group', { agencyNames: names }).reason).toBe('unmapped');
+  });
+
+  it('the agency rules are OFF when no names are given', () => {
+    for (const opts of [undefined, {}, { agencyNames: [] }, { agencyNames: undefined }]) {
+      expect(normalizeRole('Northwind', opts)).toMatchObject({
+        roleNorm: 'other',
+        reason: 'unmapped',
+      });
+      expect(normalizeRole('Northwind Lead', opts)).toMatchObject({
+        roleNorm: 'other',
+        reason: 'unmapped',
+      });
+    }
+  });
+
+  it('the name only matches as a whole word, and only before "lead"', () => {
+    expect(normalizeRole('Northwinds Lead', { agencyNames }).roleNorm).toBe('other');
+    expect(normalizeRole('Northwind Strategist', { agencyNames }).roleNorm).toBe('strategist');
+    expect(normalizeRole('Client of Northwind', { agencyNames }).roleNorm).toBe('other');
+  });
+
+  it('Business Lead stays unmapped (no ruling yet), with or without agency names', () => {
+    expect(normalizeRole('Business Lead', { agencyNames }).roleNorm).toBe('other');
+  });
+
+  it('a multi-role title stays `other` (multi_role)', () => {
+    expect(normalizeRole('Art Director / Copywriter', { agencyNames })).toMatchObject({
+      roleNorm: 'other',
+      reason: 'multi_role',
+    });
+  });
+});
+
+describe('parseAgencyNames', () => {
+  it('splits a comma list, trims, drops empties and repeats; unset is empty', () => {
+    expect(parseAgencyNames(' Northwind , ,Acme Ltd,Northwind')).toEqual(['Northwind', 'Acme Ltd']);
+    expect(parseAgencyNames('')).toEqual([]);
+    expect(parseAgencyNames(undefined)).toEqual([]);
   });
 });

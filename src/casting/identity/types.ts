@@ -32,6 +32,12 @@ export interface RosterIndexOptions {
    * any other domain is external. Neither is name-matched onto a lookalike.
    */
   readonly agencyEmailDomains?: readonly string[] | undefined;
+  /**
+   * The agency's own names (`CASTING_AGENCY_NAMES`). Only the role normaliser reads
+   * them ("<Agency> Lead" is an account lead; the bare name is a label, not a role).
+   * Default: none, no agency-specific role rules.
+   */
+  readonly agencyNames?: readonly string[] | undefined;
   readonly knownExternals?: readonly KnownExternal[] | undefined;
   /**
    * ISO dates (YYYY-MM-DD) that the caller knows are technical placeholders in

@@ -28,7 +28,8 @@
 # notice when the job does not exist yet, so the drive-sync deploy above is
 # unaffected either way. Its configuration (env vars, secrets, service
 # account, Cloud SQL attachment, resources: CASTING_JOB_ACCOUNT_IDS,
-# CASTING_JOB_APPLY, CASTING_UNKNOWN_START_DATES, CASTING_T3_*, DATABASE_URL)
+# CASTING_JOB_APPLY, CASTING_UNKNOWN_START_DATES, CASTING_AGENCY_NAMES (comma
+# list; the agency's own names for the role rules), CASTING_T3_*, DATABASE_URL)
 # lives on the job itself and is owned by hand / infrastructure, NOT by this
 # file: Deploy never sets, replaces or clears any of it. It has no Scheduler
 # trigger; a run is one manual `gcloud run jobs execute`.

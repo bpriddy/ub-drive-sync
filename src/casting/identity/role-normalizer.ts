@@ -3,6 +3,10 @@
  * Rule tables only; no model, no guessing. The caller keeps the raw string.
  *
  *  - empty or placeholder text            -> roleNorm null, seniority null (no role stated)
+ *  - a bare label that is not a role      -> roleNorm null, reason 'label': "Account", "Contact",
+ *    "Team" (list headers such as "Account: A, B") and the agency's own name (a team list).
+ *    The agency's names come from the caller (`CASTING_AGENCY_NAMES`); with none given there is
+ *    no agency-specific rule at all. "<Agency> Lead" reads as "Account Lead".
  *  - a title no rule recognises           -> 'other'
  *  - a title naming two different roles   -> 'other' (reason 'multi_role'); never the first one,
  *    except that `executive_leadership` (a seat, not a function) yields to any functional
@@ -19,7 +23,52 @@ import type { RoleNorm, Seniority } from './vocab';
 export interface RoleNormalization {
   readonly roleNorm: RoleNorm | null;
   readonly seniority: Seniority | null;
-  readonly reason: 'no_role' | 'mapped' | 'unmapped' | 'multi_role';
+  readonly reason: 'no_role' | 'label' | 'mapped' | 'unmapped' | 'multi_role';
+}
+
+export interface NormalizeRoleOptions {
+  /** The agency's own names (any case); empty or absent = no agency-specific rules. */
+  readonly agencyNames?: readonly string[] | undefined;
+}
+
+/** Words that head a list or name a team, never a role. Compared on the whole prepared title. */
+const LABELS = new Set(['account', 'contact', 'team']);
+
+/** The names list as read from `CASTING_AGENCY_NAMES` (comma list): trimmed, empties dropped. */
+export function parseAgencyNames(csv: string | undefined): string[] {
+  return [
+    ...new Set(
+      (csv ?? '')
+        .split(',')
+        .map((n) => n.trim())
+        .filter((n) => n.length > 0),
+    ),
+  ];
+}
+
+interface AgencyRules {
+  readonly names: ReadonlySet<string>;
+  readonly lead: RegExp | null;
+}
+const NO_AGENCY: AgencyRules = { names: new Set(), lead: null };
+const agencyCache = new Map<string, AgencyRules>();
+const escapeRe = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Rules for a names list, built once per distinct list. */
+function agencyRules(names: readonly string[] | undefined): AgencyRules {
+  const prepared = [...new Set((names ?? []).map(prepare).filter((n) => n.length > 0))].sort();
+  if (prepared.length === 0) return NO_AGENCY;
+  const key = prepared.join('\u0000');
+  let rules = agencyCache.get(key);
+  if (rules === undefined) {
+    const alt = prepared.map(escapeRe).join('|');
+    rules = {
+      names: new Set(prepared),
+      lead: new RegExp(`(?<![\\p{L}\\p{N}])(?:${alt}) lead(?![\\p{L}\\p{N}])`, 'gu'),
+    };
+    agencyCache.set(key, rules);
+  }
+  return rules;
 }
 
 const PLACEHOLDERS = new Set(['n/a', 'na', 'none', 'tbd', 'tbc', 'unknown', 'null', '-', '--']);
@@ -188,11 +237,22 @@ function seniorityOf(prepared: string): Seniority | null {
   return null;
 }
 
-export function normalizeRole(raw: string | null | undefined): RoleNormalization {
-  const prepared = raw ? prepare(raw) : '';
+export function normalizeRole(
+  raw: string | null | undefined,
+  options: NormalizeRoleOptions = {},
+): RoleNormalization {
+  const agency = agencyRules(options.agencyNames);
+  let prepared = raw ? prepare(raw) : '';
   if (prepared === '' || PLACEHOLDERS.has(prepared) || !/\p{L}/u.test(prepared)) {
     return { roleNorm: null, seniority: null, reason: 'no_role' };
   }
+  // A header's trailing colon ("Account:") does not change what the label is.
+  const bare = prepared.replace(/[\s:;,]+$/, '');
+  if (LABELS.has(bare) || agency.names.has(bare)) {
+    return { roleNorm: null, seniority: null, reason: 'label' };
+  }
+  // "<Agency> Lead" is the agency's account lead seat: same rule as "Account Lead".
+  if (agency.lead !== null) prepared = prepared.replace(agency.lead, 'account lead');
 
   const seniority = seniorityOf(prepared);
   const roles = new Set<RoleNorm>();

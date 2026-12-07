@@ -1,5 +1,5 @@
 /**
- * Rollup of the fused claims into the staff work join tables (fusion-v4,
+ * Rollup of the fused claims into the staff work join tables (fusion-v4; fusion-v5 adds the fold below,
  * gcp-universal-schemas#39, UB ARCHITECTURE-DECISIONS D44).
  *
  * The formula is the one of fusion-v3 (fuse.ts, score.ts); only the output
@@ -23,6 +23,8 @@
  *     claims; seniority = the highest; activity_checked = the rolled period is
  *     dated and a T2 row stands behind it (the v3 validation rule);
  *   - evidence = the union of the claims' Layer 1 rows.
+ *
+ * Then a person's role-less rows fold into their specific-role rows (foldRoleless).
  *
  * Pure and deterministic: ids and hashes come from content, never from the clock.
  */
@@ -110,6 +112,70 @@ function rollGroup(group: readonly FusedClaim[]): Rolled {
   };
 }
 
+/**
+ * The fold (fusion-v5). One person on one account, or on one campaign, who has a
+ * specific role there (not `other`: an unmatched title is no role) does not also get a role-less row: a mention that names the
+ * person without a role (an action item, an @mention, a contact list) says the
+ * same thing the role row already says. Only null-role groups fold; `other` is a
+ * title no rule reads and stays, and so do labels ("Account", the agency's own
+ * name) because fuse() already reads them as role-less (`label`), never as `other`.
+ * Different specific roles are never merged (producer + executive_producer stay).
+ *
+ * Which role-less group folds: when the person has a specific-role group here and
+ *   - the role-less group is withheld, or
+ *   - some specific-role group is served.
+ * A SERVED role-less group beside only withheld specific roles stays: dropping it
+ * would take the person off the served answer for that account or campaign.
+ *
+ * What the fold keeps: the target is the person's strongest specific-role group
+ * there (served first, then confidence, then the smaller row key). A folded group
+ * hands its evidence links to the target when both are served or both withheld;
+ * a withheld group's evidence is NOT added to a served row (a served row's links
+ * come from served claims only), it is dropped with the group. Nothing else of the
+ * target changes: period, confidence, tiers and served state are its own.
+ */
+function foldRoleless<T extends Rolled & { rowHash: string }>(
+  rows: readonly T[],
+  scope: (row: T) => string,
+): T[] {
+  const byScope = new Map<string, T[]>();
+  for (const r of rows) {
+    const k = scope(r);
+    const list = byScope.get(k);
+    if (list) list.push(r);
+    else byScope.set(k, [r]);
+  }
+  const extra = new Map<T, string[]>();
+  const dropped = new Set<T>();
+  for (const list of byScope.values()) {
+    const specific = list.filter((r) => r.roleNorm !== null && r.roleNorm !== 'other');
+    if (specific.length === 0) continue;
+    const anyServed = specific.some((r) => r.withheldReason === null);
+    const target = [...specific].sort(
+      (a, b) =>
+        Number(b.withheldReason === null) - Number(a.withheldReason === null) ||
+        b.confidence - a.confidence ||
+        byText(a.rowHash, b.rowHash),
+    )[0] as T;
+    for (const r of list) {
+      if (r.roleNorm !== null) continue;
+      if (r.withheldReason === null && !anyServed) continue;
+      dropped.add(r);
+      if ((r.withheldReason === null) === (target.withheldReason === null)) {
+        extra.set(target, [...(extra.get(target) ?? []), ...r.evidenceIds]);
+      }
+    }
+  }
+  return rows
+    .filter((r) => !dropped.has(r))
+    .map((r) => {
+      const more = extra.get(r);
+      return more === undefined
+        ? r
+        : { ...r, evidenceIds: [...new Set([...r.evidenceIds, ...more])].sort(byText) };
+    });
+}
+
 function groupBy(claims: readonly FusedClaim[], key: (c: FusedClaim) => string | null) {
   const groups = new Map<string, FusedClaim[]>();
   for (const c of claims) {
@@ -140,55 +206,61 @@ export function rollUp(args: {
     }
   }
 
-  const accounts: StaffAccountDraft[] = groupBy(args.claims, (c) =>
-    JSON.stringify([c.row.staffId, c.row.roleNorm ?? '']),
-  ).map(([, group]) => {
-    const first = group[0] as FusedClaim;
-    const rolled = rollGroup(group);
-    const rowHash = staffAccountHash(first.row.staffId, accountId, rolled.roleNorm);
-    return {
-      id: staffAccountId(buildVersion, rowHash),
-      staffId: first.row.staffId,
-      accountId,
-      source: STAFF_WORK_SOURCE,
-      buildVersion,
-      rowHash,
-      ...rolled,
-    };
-  });
+  const accounts: StaffAccountDraft[] = foldRoleless(
+    groupBy(args.claims, (c) => JSON.stringify([c.row.staffId, c.row.roleNorm ?? ''])).map(
+      ([, group]) => {
+        const first = group[0] as FusedClaim;
+        const rolled = rollGroup(group);
+        const rowHash = staffAccountHash(first.row.staffId, accountId, rolled.roleNorm);
+        return {
+          id: staffAccountId(buildVersion, rowHash),
+          staffId: first.row.staffId,
+          accountId,
+          source: STAFF_WORK_SOURCE,
+          buildVersion,
+          rowHash,
+          ...rolled,
+        };
+      },
+    ),
+    (r) => r.staffId,
+  );
 
-  const campaigns: StaffCampaignDraft[] = groupBy(args.claims, (c) =>
-    c.row.campaignId === null
-      ? null
-      : JSON.stringify([
-          c.row.staffId,
-          c.row.campaignId,
-          c.row.pieceId ?? '',
-          c.row.roleNorm ?? '',
-        ]),
-  ).map(([, group]) => {
-    const first = group[0] as FusedClaim;
-    const rolled = rollGroup(group);
-    const campaignId = first.row.campaignId as string;
-    const pieceId = first.row.pieceId;
-    // The durable project key for a re-attach after a merge (D23): the claims'
-    // job number when they agree on one, the first in text order otherwise.
-    const jobs = [
-      ...new Set(group.map((c) => c.row.jobNumber).filter((j): j is string => j !== null)),
-    ].sort(byText);
-    const rowHash = staffCampaignHash(first.row.staffId, campaignId, pieceId, rolled.roleNorm);
-    return {
-      id: staffCampaignId(buildVersion, rowHash),
-      staffId: first.row.staffId,
-      campaignId,
-      pieceId,
-      jobNumber: jobs[0] ?? null,
-      source: STAFF_WORK_SOURCE,
-      buildVersion,
-      rowHash,
-      ...rolled,
-    };
-  });
+  const campaigns: StaffCampaignDraft[] = foldRoleless(
+    groupBy(args.claims, (c) =>
+      c.row.campaignId === null
+        ? null
+        : JSON.stringify([
+            c.row.staffId,
+            c.row.campaignId,
+            c.row.pieceId ?? '',
+            c.row.roleNorm ?? '',
+          ]),
+    ).map(([, group]) => {
+      const first = group[0] as FusedClaim;
+      const rolled = rollGroup(group);
+      const campaignId = first.row.campaignId as string;
+      const pieceId = first.row.pieceId;
+      // The durable project key for a re-attach after a merge (D23): the claims'
+      // job number when they agree on one, the first in text order otherwise.
+      const jobs = [
+        ...new Set(group.map((c) => c.row.jobNumber).filter((j): j is string => j !== null)),
+      ].sort(byText);
+      const rowHash = staffCampaignHash(first.row.staffId, campaignId, pieceId, rolled.roleNorm);
+      return {
+        id: staffCampaignId(buildVersion, rowHash),
+        staffId: first.row.staffId,
+        campaignId,
+        pieceId,
+        jobNumber: jobs[0] ?? null,
+        source: STAFF_WORK_SOURCE,
+        buildVersion,
+        rowHash,
+        ...rolled,
+      };
+    }),
+    (r) => `${r.staffId}\u0000${r.campaignId}`,
+  );
 
   for (const r of accounts) assertStaffWorkInvariants(r);
   for (const r of campaigns) assertStaffWorkInvariants(r);

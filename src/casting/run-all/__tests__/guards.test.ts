@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { FUSION_VERSION } from '../../fusion/constants';
 import { GuardError, PILOT_HEADER_FILE } from '../../t3/ledger';
 import { signatureOf } from '../../t3/pilot';
 import { parsePilotArgs, type PilotArgs } from '../../t3/pilot-args';
@@ -164,7 +165,7 @@ describe('paid-twice detector', () => {
 describe('fusion version pin reminder', () => {
   it('speaks only when a pin is set and differs from the code', () => {
     expect(fusionPinReminder({})).toBeNull();
-    expect(fusionPinReminder({ STAFF_WORK_BUILD_VERSION: 'fusion-v4' })).toBeNull();
+    expect(fusionPinReminder({ STAFF_WORK_BUILD_VERSION: FUSION_VERSION })).toBeNull();
     expect(fusionPinReminder({ STAFF_WORK_BUILD_VERSION: 'fusion-v0' })).toMatch(/fusion-v0/);
     // the casting pin is retired with experience (D44): it no longer speaks
     expect(fusionPinReminder({ CASTING_FUSION_VERSION: 'fusion-v0' })).toBeNull();

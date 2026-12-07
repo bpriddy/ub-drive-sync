@@ -123,7 +123,8 @@ node dist/src/casting/t3/load-main.js ... --apply
 `--ledger-dir` and `--account-id` are required. The account must be the one in the ledger header's
 signature (and in every ok and copy cell), otherwise the load is refused before the roster is read.
 `--agency-domain` (repeatable) is added to `CASTING_AGENCY_EMAIL_DOMAINS`; `--unknown-start-date` is
-the pilot's roster option. Use the same values as the pilot run. Unknown flags are errors.
+the pilot's roster option. Use the same values as the pilot run (`CASTING_AGENCY_NAMES`, if set, too:
+it changes the role read from a title, see docs/casting-fusion.md). Unknown flags are errors.
 
 What it does: every ok cell's validated, grounded mentions are resolved again against the **current**
 roster by the stage's own function (`resolveLedgerRecords`, the one `runT3` uses): the same row builder

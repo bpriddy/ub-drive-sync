@@ -112,8 +112,10 @@ describe('rollUp: which rows exist', () => {
     expect(roll([claim({})]).campaigns[0]!.jobNumber).toBeNull();
   });
 
-  it('a role-less claim is its own row (role NULL), apart from the stated roles', () => {
-    const r = roll([claim({ roleNorm: null }), claim({})]);
+  it('a role-less claim is its own row (role NULL) when the person states no role there', () => {
+    // Was: beside a copywriter claim of the same person. fusion-v5 folds that one (fold tests below);
+    // a role-less claim of ANOTHER person, or the person's only claim, still is its own row.
+    const r = roll([claim({ roleNorm: null }), claim({ staffId: STAFF_2 })]);
     expect(r.accounts.map((a) => a.roleNorm)).toEqual(expect.arrayContaining([null, 'copywriter']));
     expect(r.accounts).toHaveLength(2);
   });
@@ -247,6 +249,28 @@ describe('rollUp over the real formula', () => {
     }
   });
 
+  it('fusion-v5 end to end: an "Account" label mention beside a stated role leaves one row', () => {
+    resetIds();
+    const t3 = (p: Parameters<typeof ev>[0]) => ev({ confidence: 0.9, ...p });
+    const claims = fuse({
+      ...baseInput([
+        t3({ source: 'drive_content', roleNorm: 'producer', roleRaw: 'Producer', pieceId: PIECE }),
+        t3({ source: 'drive_metadata', pieceId: PIECE, confidence: 0.3 }),
+        // another project of the same account (a job the catalog does not know): only a list header
+        t3({
+          source: 'drive_content',
+          roleNorm: 'other',
+          roleRaw: 'Account',
+          jobNumber: 'JOB9999999',
+        }),
+      ]),
+    }).claims;
+    // the label did form a role-less claim; the fold is what removes its row
+    expect(claims.map((c) => c.row.roleNorm).sort()).toEqual(['producer', null].sort());
+    const r = rollUp({ accountId: ACCOUNT, buildVersion: BUILD, claims });
+    expect(r.accounts.map((a) => a.roleNorm)).toEqual(['producer']);
+  });
+
   it('served rows exist exactly where served claims do', () => {
     resetIds();
     const claims = fuse(
@@ -264,5 +288,139 @@ describe('rollUp over the real formula', () => {
     const servedClaims = claims.filter((c) => c.row.withheldReason === null).length;
     expect(servedClaims).toBeGreaterThan(0);
     expect(r.accounts.filter((x) => x.withheldReason === null).length).toBeGreaterThan(0);
+  });
+});
+
+describe('rollUp: the fold of role-less rows (fusion-v5)', () => {
+  const E = (n: number) => uid(8, n);
+  const ids = (rows: { evidenceIds: string[] }[]) => rows.map((r) => r.evidenceIds);
+
+  it("a role-less row folds into the same person's specific role: account and campaign", () => {
+    const r = roll([
+      claim({ roleNorm: 'producer', evidenceIds: [E(1)] }),
+      claim({ roleNorm: null, evidenceIds: [E(2)] }),
+    ]);
+    expect(r.accounts.map((a) => a.roleNorm)).toEqual(['producer']);
+    expect(r.campaigns.map((c) => c.roleNorm)).toEqual(['producer']);
+    // its evidence links moved to the person's row
+    expect(ids(r.accounts)).toEqual([[E(1), E(2)]]);
+    expect(ids(r.campaigns)).toEqual([[E(1), E(2)]]);
+  });
+
+  it('the campaign fold crosses pieces; the account fold crosses campaigns', () => {
+    const r = roll([
+      claim({ roleNorm: 'producer', pieceId: PIECE, evidenceIds: [E(1)] }),
+      claim({ roleNorm: null, pieceId: null, evidenceIds: [E(2)] }),
+      claim({ roleNorm: null, campaignId: CAMP_2, evidenceIds: [E(3)] }),
+    ]);
+    // CAMP_2 has no specific role of the person: its role-less row stays on the campaign table
+    expect(r.campaigns.map((c) => [c.campaignId, c.roleNorm]).sort()).toEqual(
+      [
+        [CAMP, 'producer'],
+        [CAMP_2, null],
+      ].sort(),
+    );
+    // but on the account the person has a role, so no role-less account row remains
+    expect(r.accounts.map((a) => a.roleNorm)).toEqual(['producer']);
+    expect(r.accounts[0]!.evidenceIds).toEqual([E(1), E(2), E(3)]);
+  });
+
+  it('different specific roles are never merged (ladder variants stay)', () => {
+    const r = roll([
+      claim({ roleNorm: 'producer' }),
+      claim({ roleNorm: 'executive_producer' }),
+      claim({ roleNorm: null }),
+    ]);
+    expect(r.accounts.map((a) => a.roleNorm).sort()).toEqual(['executive_producer', 'producer']);
+  });
+
+  it('`other` (a genuine unmatched or multi-role title) is not folded', () => {
+    const r = roll([claim({ roleNorm: 'producer' }), claim({ roleNorm: 'other' })]);
+    expect(r.accounts.map((a) => a.roleNorm).sort()).toEqual(['other', 'producer']);
+  });
+
+  it('a person whose only rows are role-less or `other` keeps them', () => {
+    const r = roll([
+      claim({ staffId: STAFF, roleNorm: null }),
+      claim({ staffId: STAFF_2, roleNorm: 'other' }),
+      claim({ staffId: STAFF_2, roleNorm: null }),
+    ]);
+    expect(r.accounts.filter((a) => a.staffId === STAFF).map((a) => a.roleNorm)).toEqual([null]);
+    expect(
+      r.accounts
+        .filter((a) => a.staffId === STAFF_2)
+        .map((a) => a.roleNorm)
+        .sort(),
+    ).toEqual([null, 'other']);
+  });
+
+  it("the fold is per person: another person's role does not absorb a role-less row", () => {
+    const r = roll([claim({ staffId: STAFF, roleNorm: null }), claim({ staffId: STAFF_2 })]);
+    expect(r.accounts).toHaveLength(2);
+  });
+
+  it('the evidence goes to the strongest specific row: served first, then confidence', () => {
+    const r = roll([
+      claim({ roleNorm: 'producer', confidence: 0.99, withheldReason: 'unconfirmed' }),
+      claim({ roleNorm: 'copywriter', confidence: 0.8, evidenceIds: [E(1)] }),
+      claim({ roleNorm: 'art_director', confidence: 0.9, evidenceIds: [E(2)] }),
+      claim({ roleNorm: null, evidenceIds: [E(3)] }),
+    ]);
+    const byRole = new Map(r.accounts.map((a) => [a.roleNorm, a.evidenceIds]));
+    expect(byRole.get('art_director')).toEqual([E(2), E(3)]);
+    expect(byRole.get('copywriter')).toEqual([E(1)]);
+    expect(r.accounts).toHaveLength(3);
+  });
+
+  it('the fold changes nothing but the evidence list of the target row', () => {
+    const alone = roll([
+      claim({ roleNorm: 'producer', confidence: 0.7, periodStart: '2024-02-01' }),
+    ]);
+    const folded = roll([
+      claim({ roleNorm: 'producer', confidence: 0.7, periodStart: '2024-02-01' }),
+      claim({ roleNorm: null, confidence: 0.95, periodStart: '2020-01-01', tiers: ['T2', 'T3'] }),
+    ]);
+    const strip = (x: { evidenceIds: string[] }) => ({ ...x, evidenceIds: [] });
+    expect(strip(folded.accounts[0]!)).toEqual(strip(alone.accounts[0]!));
+  });
+
+  it('a withheld role-less row folds, but its evidence does not enter a served row', () => {
+    const r = roll([
+      claim({ roleNorm: 'producer', evidenceIds: [E(1)] }),
+      claim({ roleNorm: null, withheldReason: 'unconfirmed', evidenceIds: [E(2)] }),
+    ]);
+    expect(r.accounts.map((a) => [a.roleNorm, a.withheldReason, a.evidenceIds])).toEqual([
+      ['producer', null, [E(1)]],
+    ]);
+  });
+
+  it('a served role-less row stays when every specific role of the person is withheld', () => {
+    const r = roll([
+      claim({ roleNorm: 'producer', withheldReason: 'conflicting' }),
+      claim({ roleNorm: null }),
+    ]);
+    expect(r.accounts.map((a) => [a.roleNorm, a.withheldReason]).sort()).toEqual([
+      [null, null],
+      ['producer', 'conflicting'],
+    ]);
+  });
+
+  it('withheld role-less beside withheld specific: folded, evidence joins the withheld row', () => {
+    const w = { withheldReason: 'unconfirmed' } as const;
+    const r = roll([
+      claim({ roleNorm: 'producer', evidenceIds: [E(1)], ...w }),
+      claim({ roleNorm: null, evidenceIds: [E(2)], ...w }),
+    ]);
+    expect(r.accounts).toHaveLength(1);
+    expect(r.accounts[0]!.evidenceIds).toEqual([E(1), E(2)]);
+  });
+
+  it('is deterministic whatever the claim order', () => {
+    const claims = [
+      claim({ roleNorm: 'producer', evidenceIds: [E(1)] }),
+      claim({ roleNorm: 'copywriter', evidenceIds: [E(2)] }),
+      claim({ roleNorm: null, evidenceIds: [E(3)] }),
+    ];
+    expect(JSON.stringify(roll([...claims].reverse()))).toBe(JSON.stringify(roll(claims)));
   });
 });

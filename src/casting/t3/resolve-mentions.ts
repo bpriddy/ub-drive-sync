@@ -113,7 +113,7 @@ export function mentionsToDrafts(input: ResolveDocInput, counts: ResolveCounts):
       { rawName: m.rawName, isClientSide: m.isClientSide, evidenceDate },
       input.context,
     );
-    const role = normalizeRole(m.rawRole);
+    const role = normalizeRole(m.rawRole, { agencyNames: input.index.agencyNames });
     const base = {
       raw_name: m.rawName,
       account_id: input.candidate.accountId,

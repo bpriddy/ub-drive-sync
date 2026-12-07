@@ -74,6 +74,47 @@ A row built from several claims takes its values as follows:
 too. `drift-pg.ts` reads `staff_accounts`, whose `tiers` column is the tier
 agreement. A drift baseline taken on `fusion-v3` is not comparable.
 
+## Role rules and the fold (`fusion-v5`)
+
+The formula is unchanged. Two things change what a row says about a person's role.
+
+**Role read at fuse time.** `fuse()` normalises each row's `role_raw` with the
+CURRENT rule table (`identity/role-normalizer.ts`) and uses that answer, with its
+seniority, instead of the stored `role_norm` / `seniority`. A row with no `role_raw`
+(T1, T2, no stated role) keeps the stored values. So a rule change reaches existing
+evidence by re-fusing: no T3 run, no reload (`claim_hash` is built from `role_raw` and
+the load is ON CONFLICT DO NOTHING, so a reload would not have updated the rows).
+The fusion job reads `CASTING_AGENCY_NAMES` too (below); a re-fusion with the variable
+unset applies no agency rule.
+
+**Labels.** A bare label that is not a role reads as NO role (`null`, reason `label`),
+not as `other`: "Account", "Contact", "Team" and the agency's own name. ("Production" in
+the same header lists is a producer.) A label row is presence evidence like any
+role-less row and does not count as a stated role in the row strength. "<Agency> Lead"
+maps like "Account Lead" (`account_director`, seniority `lead`). The agency names come
+from the job env var `CASTING_AGENCY_NAMES` (comma list, case-insensitive; set it where
+`CASTING_AGENCY_EMAIL_DOMAINS` is set; unset = no agency-specific rule). "Business Lead"
+is deliberately unmapped (no ruling), and multi-role titles stay `other`.
+
+**The fold** (`rollup.ts`). One person on one account (and likewise on one campaign,
+across its pieces) who has a specific role there gets no role-less row beside it. A
+"specific role" is any role except `other`. Decision per role-less group:
+
+- folds when the person has a specific-role group there AND (the role-less group is
+  withheld OR some specific-role group is served);
+- stays when it is served and every specific-role group is withheld (it would take the
+  person off the served answer);
+- `other` groups are never folded (a genuine unmatched or multi-role title), and
+  different specific roles are never merged (producer + executive_producer stay);
+- a person whose only rows are role-less / `other` keeps them.
+
+The folded group's evidence links move to the person's strongest specific-role row
+(served first, then confidence, then the smaller `row_hash`) when both are served or
+both withheld. A withheld group's links are dropped, not added to a served row (a
+served row's links come from served claims only). Period, confidence, tiers and the
+served state of the target do not change. Labels never reach the fold as `other`: fuse
+already reads them as role-less.
+
 ## Confidence formula (`fusion-v3`, formula unchanged since `fusion-v2`)
 
 ```
@@ -233,6 +274,22 @@ switched. Order:
 `fusion-v3` changes served results (it can drop claims that rested on an old content
 version), so the same order applies: do not switch the pin until the rebuild has finished for
 EVERY account. In particular, switch the pin in UB only after that.
+
+### Applying `fusion-v5` (role rules, fold, fuse-time read)
+
+Not run by the code change; do these in order, for the casting job's accounts:
+
+1. Deploy the code (job image) and set `CASTING_AGENCY_NAMES` on the casting job (and on
+   any job that runs the T3 load or pilot) to the agency's own names, comma list.
+2. Dry-run fusion for one account (`--account-id <uuid>`), check `rows.accounts` /
+   `rows.accountsServed` against the current rows: fewer role-less and `other` rows,
+   no served person lost.
+3. `--apply` fusion for ALL of the job's accounts, in a short window. No T3 run and no
+   evidence load is needed: the new rules are read from `role_raw` at fuse time.
+4. Switch UB's `STAFF_WORK_BUILD_VERSION` to `fusion-v5` right after the last account
+   finishes. Until then the served answer for the rebuilt accounts is empty (above).
+5. Later T3 loads keep storing the role as of load time; it does not matter for the
+   served rows, fusion re-reads `role_raw`. Keep `CASTING_AGENCY_NAMES` set on both.
 
 Rolling back is the same order in reverse: deploy the old code, re-apply, switch the pin.
 

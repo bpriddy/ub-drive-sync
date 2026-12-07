@@ -12,6 +12,7 @@
  */
 import { prisma } from '../../prisma';
 import { logger } from '../../logger';
+import { parseAgencyNames } from '../identity';
 import { parseFusionArgs } from './args';
 import {
   PgActivityHorizon,
@@ -41,6 +42,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       apply: args.apply,
       chunkSize: args.chunkSize ?? undefined,
       today: new Date(),
+      agencyNames: parseAgencyNames(process.env['CASTING_AGENCY_NAMES']),
     },
   );
   console.log(JSON.stringify({ msg: 'casting-fusion report', report }));
