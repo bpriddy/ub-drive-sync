@@ -278,9 +278,9 @@ the model matched to a folder that is not that campaign's `drive_folder_id`) or
 from the scan's own scope (the campaign being scanned), and casting reads it
 (`campaign:<id>`). "No campaign folder above this file" is therefore no proof
 that the attribution is wrong, and the catch-up adds or corrects a folder
-attribution but never removes one. When some other reason writes a row for such
-a file, the row carries the folder attribution as before: NULL when no campaign
-folder is above the file.
+attribution but never removes one. When some other reason (a rename, a move, a
+new version) writes a row for such a file, the row keeps the campaign its latest
+row had unless a campaign folder above the file names one.
 
 **Deploy order.** The column arrives with gub-schemas 1.26.0 and the matching
 UB migration. Apply the migration **before** deploying an image built against

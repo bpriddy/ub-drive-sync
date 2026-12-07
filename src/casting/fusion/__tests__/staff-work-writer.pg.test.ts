@@ -74,7 +74,7 @@ describe.skipIf(!URL_)('fusion apply into the staff work tables on a throwaway P
                             quote, confidence, extractor_version, sync_run_id, claim_hash)
       VALUES (${id}::uuid, ${r.staff}::uuid, 'Synthetic Person', 'staff', ${ACC}::uuid, ${r.job ?? null},
               ${r.campaign ?? null}::uuid, ${r.piece ?? null}::uuid,
-              ${content && r.role ? 'Synthetic Title' : null}, ${r.role ?? null},
+              ${content && r.role ? r.role.replace(/_/g, ' ') : null}, ${r.role ?? null},
               '2025-02-01'::date, '2025-06-30'::date, ${r.source}, ${r.file},
               ${content ? 'a short synthetic quote' : null}, ${r.confidence},
               ${content ? 't3-v1:synthetic' : 't1-metadata-v2'}, ${RUN}::uuid, ${`claim-${seq}`})
@@ -234,6 +234,20 @@ describe.skipIf(!URL_)('fusion apply into the staff work tables on a throwaway P
     expect(await db.$queryRaw`SELECT * FROM staff_campaigns WHERE id = ${MANUAL}::uuid`).toEqual(
       manualBefore,
     );
+  });
+
+  it('fusion-v5: the role is read from role_raw at fuse time, so a stale role_norm does not matter', async () => {
+    // role_norm as an older rule table could have stored it; role_raw ('producer') is unchanged.
+    await db.$executeRaw`UPDATE evidence SET role_norm = 'other' WHERE staff_id = ${S2}::uuid`;
+    await apply();
+    expect((await driveRows()).accounts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ staff_id: S2, role_norm: 'producer' })]),
+    );
+    // a label ("Account") stored as `other` reads as no role: a role-less row, never `other`
+    await db.$executeRaw`UPDATE evidence SET role_raw = 'Account' WHERE staff_id = ${S2}::uuid`;
+    await apply();
+    const s2 = (await driveRows()).accounts.filter((a) => a.staff_id === S2);
+    expect(s2.map((a) => a.role_norm)).toEqual([null]);
   });
 
   it('a rebuild after the evidence is gone empties the drive rows, and still keeps the manual row', async () => {

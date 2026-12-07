@@ -1,8 +1,8 @@
 export { buildRosterIndex } from './roster-index';
 export type { RosterIndex } from './roster-index';
 export { resolveIdentity } from './resolve';
-export { normalizeRole } from './role-normalizer';
-export type { RoleNormalization } from './role-normalizer';
+export { normalizeRole, parseAgencyNames } from './role-normalizer';
+export type { NormalizeRoleOptions, RoleNormalization } from './role-normalizer';
 export {
   CASTING_EMPLOYMENT_START_TOLERANCE_DAYS,
   PERSON_KINDS,

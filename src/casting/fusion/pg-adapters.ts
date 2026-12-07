@@ -79,6 +79,7 @@ interface EvidenceDbRow {
   pieceId: string | null;
   roleNorm: string | null;
   seniority: string | null;
+  roleRaw: string | null;
   periodStart: string | null;
   periodEnd: string | null;
   source: string;
@@ -98,7 +99,7 @@ export class PgEvidenceReader implements EvidenceReader {
 
   /**
    * One account, keyset-paged by id. Selects only what the formula reads: no raw
-   * name, no quote, no raw role text (only whether a quote and a role are present).
+   * name, no quote (only whether one is present); the raw role title is read to apply the current role rules.
    * Each row also carries its load run and the run's start (`sync_runs`, a RESTRICT
    * foreign key, so the join drops nothing): `keepNewestLoadPerFile` orders loads by it.
    */
@@ -117,6 +118,7 @@ export class PgEvidenceReader implements EvidenceReader {
              e.piece_id           AS "pieceId",
              e.role_norm          AS "roleNorm",
              e.seniority,
+             e.role_raw           AS "roleRaw",
              to_char(e.period_start, 'YYYY-MM-DD') AS "periodStart",
              to_char(e.period_end, 'YYYY-MM-DD')   AS "periodEnd",
              e.source,
@@ -146,6 +148,7 @@ export class PgEvidenceReader implements EvidenceReader {
       pieceId: r.pieceId,
       roleNorm: inSet<RoleNorm>(ROLE_NORMS, r.roleNorm, 'role_norm'),
       seniority: inSet<Seniority>(SENIORITIES, r.seniority, 'seniority'),
+      roleRaw: r.roleRaw,
       periodStart: r.periodStart,
       periodEnd: r.periodEnd,
       source: inSet<EvidenceSource>(EVIDENCE_SOURCES, r.source, 'source') as EvidenceSource,

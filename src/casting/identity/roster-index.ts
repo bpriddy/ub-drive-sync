@@ -30,6 +30,8 @@ export interface RosterIndex {
   readonly byToken: Multi;
   readonly byLastToken: Multi;
   readonly agencyDomains: ReadonlySet<string>;
+  /** The agency's own names as given (role rules only, see `RosterIndexOptions.agencyNames`). */
+  readonly agencyNames: readonly string[];
   readonly externalNameKeys: ReadonlySet<string>;
   readonly externalEmails: ReadonlySet<string>;
   readonly startToleranceDays: number;
@@ -141,6 +143,7 @@ export function buildRosterIndex(
     byToken,
     byLastToken,
     agencyDomains: new Set((options.agencyEmailDomains ?? []).map((d) => d.trim().toLowerCase())),
+    agencyNames: [...(options.agencyNames ?? [])],
     externalNameKeys,
     externalEmails,
     startToleranceDays: CASTING_EMPLOYMENT_START_TOLERANCE_DAYS,

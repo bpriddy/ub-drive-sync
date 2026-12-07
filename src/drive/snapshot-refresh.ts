@@ -46,7 +46,8 @@
  * LLM-claimed existing campaign) or from the scan's own scope, neither of which
  * a listing can see, so "no campaign folder above the file" is not evidence
  * that the attribution is wrong. The catch-up adds or corrects a folder
- * attribution; it never removes one. It costs one row per file under the
+ * attribution; it never removes one, and a row written for another reason
+ * keeps the latest row's campaign when no folder names one. It costs one row per file under the
  * folder, once: the new row carries the campaign, so the next run finds it
  * equal and writes nothing.
  *
@@ -498,7 +499,10 @@ export async function refreshFileSnapshots(args: {
           syncRunId: null,
           scope: {
             accountId: account.id,
-            campaignId,
+            // A file outside every campaign folder keeps the campaign its last
+            // row had (the scan's classifier or scope may have set it): a
+            // rename or a move must not erase an attribution.
+            campaignId: campaignId ?? latest?.campaignId ?? null,
           },
           file,
           wasExtracted: false,

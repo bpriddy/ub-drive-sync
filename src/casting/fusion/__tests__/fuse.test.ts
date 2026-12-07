@@ -61,7 +61,7 @@ describe('a served claim', () => {
       periodEnd: '2023-06-30',
       confidence: 0.877, // T3 capped at 0.8 (quote, role): 1 - 0.2 * 0.7 * 0.88
       withheldReason: null,
-      fusionVersion: 'fusion-v4',
+      fusionVersion: 'fusion-v5',
     });
     expect(c.tiers).toEqual(['T1', 'T2', 'T3']);
     expect(c.evidenceIds).toEqual(rows.map((r) => r.id).sort());
@@ -729,5 +729,66 @@ describe('job numbers the catalog does not know', () => {
     expect(
       (find(fuse(baseInput(majority)), STAFF_A, 'copywriter') as FusedClaim).row.campaignId,
     ).toBe(CAMPAIGN_LOST);
+  });
+});
+
+describe('role read at fuse time (fusion-v5)', () => {
+  const raw = (roleRaw: string, stored: RoleNorm | null, p: Partial<FusionEvidence> = {}) =>
+    t3(stored, { roleRaw, ...p });
+
+  it('the raw title is normalised with the current rules, not the stored role_norm', () => {
+    // Stored as `other` by an older rule table; the raw title now maps.
+    const out = fuse(baseInput([raw('NORTHWIND LEAD', 'other')]));
+    expect(out.claims).toHaveLength(1);
+    expect(out.claims[0]!.row.roleNorm).toBe('other');
+    const withAgency = fuse({
+      ...baseInput([raw('NORTHWIND LEAD', 'other')]),
+      agencyNames: ['Northwind'],
+    });
+    expect(withAgency.claims.map((c) => c.row.roleNorm)).toEqual(['account_director']);
+    expect(find(withAgency, STAFF_A, 'account_director')?.row.seniority).toBe('lead');
+  });
+
+  it('a stored role that the rules no longer give is replaced (seniority follows the title)', () => {
+    const out = fuse(
+      baseInput([raw('Senior Copywriter', 'art_director', { seniority: 'director' })]),
+    );
+    expect(out.claims.map((c) => [c.row.roleNorm, c.row.seniority])).toEqual([
+      ['copywriter', 'senior'],
+    ]);
+  });
+
+  it('a label row states no role: it is presence evidence for the person, not an `other` claim', () => {
+    const rows = [raw('Account', 'other'), raw('Producer', 'producer', { pieceId: PIECE })];
+    const out = fuse(baseInput(rows));
+    expect(out.claims.map((c) => c.row.roleNorm)).toEqual(['producer']);
+    // ...and it joins the producer claim as evidence like any role-less row.
+    expect(out.claims[0]!.evidenceIds).toHaveLength(2);
+  });
+
+  it('a label row does not count as a stated role in the row strength', () => {
+    const stated = fuse(baseInput([t3(null, { roleRaw: 'TBD', hasRole: true })]));
+    const label = fuse(baseInput([t3('other', { roleRaw: 'Contact', hasRole: true })]));
+    const none = fuse(baseInput([t3(null, { hasRole: false })]));
+    const t3Score = (o: FusionOutput) => o.claims[0]!.tierScores.T3 as number;
+    expect(t3Score(label)).toBe(t3Score(none));
+    expect(t3Score(label)).toBeLessThan(t3Score(stated));
+  });
+
+  it('role_raw null (or absent) keeps the stored role and seniority as they are', () => {
+    const rows = [
+      t3('producer', { roleRaw: null, seniority: 'lead' }),
+      t3('copywriter', { seniority: 'senior' }),
+    ];
+    const out = fuse(baseInput(rows));
+    expect(find(out, STAFF_A, 'producer')?.row.seniority).toBe('lead');
+    expect(find(out, STAFF_A, 'copywriter')?.row.seniority).toBe('senior');
+  });
+
+  it('row order does not matter', () => {
+    const rows = [raw('Account', 'other'), raw('Producer', 'other', { pieceId: PIECE })];
+    const a = fuse({ ...baseInput(rows), agencyNames: ['Northwind'] });
+    const b = fuse({ ...baseInput([...rows].reverse()), agencyNames: ['Northwind'] });
+    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
   });
 });

@@ -27,6 +27,7 @@ const m = (over: Partial<GroundedMention> & { rawName: string }): GroundedMentio
 const run = (
   mentions: GroundedMention[],
   context?: Parameters<typeof mentionsToDrafts>[0]['context'],
+  idx: RosterIndex = index,
 ) => {
   const counts = newResolveCounts();
   const drafts = mentionsToDrafts(
@@ -34,7 +35,7 @@ const run = (
       candidate: doc,
       docType: 'credits_or_team',
       mentions,
-      index,
+      index: idx,
       context,
       extractorVersion: 'v',
       contentVersion: 'cell-1',
@@ -44,6 +45,37 @@ const run = (
   );
   return { drafts, counts };
 };
+
+describe('mentionsToDrafts: agency names reach the role rules', () => {
+  const withNames = () =>
+    buildRosterIndex(ROSTER, {
+      agencyEmailDomains: ['agency.example'],
+      agencyNames: ['Northwind'],
+    });
+  const roles = (idx: RosterIndex) =>
+    run(
+      [
+        m({ rawName: 'Jürgen Falkenrath', rawRole: 'NORTHWIND LEAD' }),
+        m({ rawName: 'Jürgen Falkenrath', rawRole: 'Account' }),
+      ],
+      undefined,
+      idx,
+    ).drafts.map((d) => [d.row.role_raw, d.row.role_norm]);
+
+  it('"<Agency> Lead" is an account lead and a bare label has no role', () => {
+    expect(roles(withNames())).toEqual([
+      ['NORTHWIND LEAD', 'account_director'],
+      ['Account', null],
+    ]);
+  });
+
+  it('without agency names only the generic label rule applies', () => {
+    expect(roles(index)).toEqual([
+      ['NORTHWIND LEAD', 'other'],
+      ['Account', null],
+    ]);
+  });
+});
 
 describe('mentionsToDrafts', () => {
   it('collapses a repeated claim and counts it', () => {

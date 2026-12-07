@@ -7,6 +7,9 @@
  * metrics. The formula is documented in score.ts and docs/casting-fusion.md.
  *
  * Steps:
+ *   0. read each row's role from its raw title with the CURRENT rules (`renormalizeRole`):
+ *      the stored `role_norm` is only a cache of the rules at load time, and a rule change
+ *      reaches old evidence by re-fusing, with no reload;
  *   1. drop duplicate ids, sort by id (so nothing below depends on input order);
  *   2. supersede older extractor versions per (source, file), then keep only the newest
  *      load of each T3 file (an older content version is not counted);
@@ -37,6 +40,7 @@ import {
   STORE_PRESENCE_ONLY_CLAIMS,
   TIER_OF_SOURCE,
 } from './constants';
+import { normalizeRole } from '../identity/role-normalizer';
 import { assertExperienceInvariants } from './invariants';
 import { addDays, deriveClaimPeriod, envelope, campaignPeriod, periodsOverlap } from './period';
 import { keepNewestLoadPerFile } from './newest-load';
@@ -189,6 +193,26 @@ function settleJobCampaigns(
   }
 }
 
+/**
+ * The row with `roleNorm` / `seniority` taken from its raw title under the current
+ * rules. A row with no raw title is returned as it is. A bare label ("Account",
+ * the agency's own name) states no role, so it also stops counting as a stated role
+ * in the row's strength (`hasRole`); it stays presence evidence for the person.
+ */
+export function renormalizeRole(
+  r: FusionEvidence,
+  agencyNames: readonly string[] | undefined,
+): FusionEvidence {
+  if (r.roleRaw === undefined || r.roleRaw === null) return r;
+  const n = normalizeRole(r.roleRaw, { agencyNames });
+  return {
+    ...r,
+    roleNorm: n.roleNorm,
+    seniority: n.seniority,
+    hasRole: n.reason === 'label' ? false : r.hasRole,
+  };
+}
+
 export function fuse(input: FusionInput): FusionOutput {
   const metrics: FusionMetrics = {
     evidenceRows: input.evidence.length,
@@ -214,7 +238,8 @@ export function fuse(input: FusionInput): FusionOutput {
 
   // 1. duplicate ids (a re-delivered row), then a total order by id.
   const unique = new Map<string, FusionEvidence>();
-  for (const r of input.evidence) {
+  for (const row of input.evidence) {
+    const r = renormalizeRole(row, input.agencyNames);
     const seen = unique.get(r.id);
     if (seen === undefined) unique.set(r.id, r);
     else {

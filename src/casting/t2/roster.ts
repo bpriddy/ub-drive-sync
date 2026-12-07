@@ -23,6 +23,8 @@ type BuildFn = (entries: readonly RosterEntry[], options?: RosterIndexOptions) =
 export interface T2RosterOptions {
   agencyDomains: readonly string[];
   unknownStartDates: readonly string[];
+  /** The agency's own names (`CASTING_AGENCY_NAMES`), read by the T3 role normaliser only. */
+  agencyNames?: readonly string[] | undefined;
 }
 
 export function buildT2Roster(
@@ -33,6 +35,7 @@ export function buildT2Roster(
   const buildOptions: BuildOptions = {
     agencyEmailDomains: options.agencyDomains,
     unknownStartDates: options.unknownStartDates,
+    agencyNames: options.agencyNames,
   };
   const index = build(entries, buildOptions);
   const placeholder = options.unknownStartDates[0];

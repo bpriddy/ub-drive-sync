@@ -18,7 +18,8 @@ import type { Tier } from './constants';
 
 /**
  * One Layer 1 row as the fusion reads it. Only the columns the formula needs:
- * names, quotes and raw role text never enter this stage.
+ * names and quotes never enter this stage. The raw role title does (`roleRaw`), only to
+ * be normalised again with the current rules (see fuse.ts).
  */
 export interface FusionEvidence {
   /** Row id; links and the stable sort use it. */
@@ -29,8 +30,14 @@ export interface FusionEvidence {
   jobNumber: string | null;
   campaignId: string | null;
   pieceId: string | null;
+  /** The stored value. When `roleRaw` is set, fuse() replaces it with the current rules' answer. */
   roleNorm: RoleNorm | null;
   seniority: Seniority | null;
+  /**
+   * The raw title text of the row (`evidence.role_raw`). Absent or null = the stored
+   * `roleNorm` / `seniority` are used as they are (T1 / T2 rows, and rows with no stated role).
+   */
+  roleRaw?: string | null | undefined;
   /** YYYY-MM-DD */
   periodStart: string | null;
   periodEnd: string | null;
@@ -84,6 +91,8 @@ export interface FusionInput {
   campaigns: readonly FusionCampaign[];
   pieces: readonly FusionPiece[];
   staff: readonly FusionStaff[];
+  /** The agency's own names (`CASTING_AGENCY_NAMES`) for the role rules; absent = none. */
+  agencyNames?: readonly string[] | undefined;
   /**
    * First day with `drive_edit_stats` per account (the T2 horizon of the account).
    * Used by the proxy metrics only. Absent or null = no T2 data for the account.

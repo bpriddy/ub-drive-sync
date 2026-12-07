@@ -38,6 +38,7 @@ const dbRow = (over: Record<string, unknown> = {}) => ({
   pieceId: null,
   roleNorm: 'copywriter',
   seniority: null,
+  roleRaw: 'Copywriter',
   periodStart: '2023-01-01',
   periodEnd: '2023-12-31',
   source: 'drive_content',
@@ -52,7 +53,7 @@ const dbRow = (over: Record<string, unknown> = {}) => ({
 });
 
 describe('PgEvidenceReader', () => {
-  it('reads one account keyset-paged by id and selects no name, quote or raw role', async () => {
+  it('reads one account keyset-paged by id and selects no name or quote text, and the raw role title only to re-normalize it', async () => {
     const { db, calls } = fakeDb([[dbRow()]]);
     const out = await new PgEvidenceReader(db).readPage(ACCOUNT, null, 500);
     expect(out).toHaveLength(1);
@@ -62,12 +63,21 @@ describe('PgEvidenceReader', () => {
     expect(sql.sql).toMatch(/ORDER BY e\.id/);
     expect(sql.sql).toMatch(/LIMIT/);
     expect(sql.sql).not.toMatch(/raw_name/);
-    // The quote and the raw role are read only as presence flags, never as text.
+    // The quote is read only as a presence flag, never as text. The raw role title IS read
+    // (fusion-v5): fuse() normalizes it again with the current rules.
     const withoutFlags = sql.sql
       .replace(/\(e\.quote IS NOT NULL\)/, '')
-      .replace(/\(e\.role_raw IS NOT NULL\)/, '');
+      .replace(/\(e\.role_raw IS NOT NULL\)/, '')
+      .replace(/e\.role_raw\s+AS "roleRaw"/, '');
     expect(withoutFlags).not.toMatch(/quote|role_raw/);
+    expect(sql.sql).toMatch(/e\.role_raw\s+AS "roleRaw"/);
     expect(sql.values).toEqual([ACCOUNT, '00000000-0000-0000-0000-000000000000', 500]);
+  });
+
+  it('carries the raw role title (null stays null), for the fuse-time re-normalization', async () => {
+    const { db } = fakeDb([[dbRow(), dbRow({ id: uid(9, 2), roleNorm: null, roleRaw: null })]]);
+    const out = await new PgEvidenceReader(db).readPage(ACCOUNT, null, 500);
+    expect(out.map((r) => r.roleRaw)).toEqual(['Copywriter', null]);
   });
 
   it('carries the load run and its start, for the newest-load rule', async () => {

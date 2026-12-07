@@ -8,7 +8,7 @@
  * model client anywhere in its import closure (a test walks it).
  */
 import type { TraversedFile } from '../../drive/types';
-import type { RosterEntry, RosterIndex } from '../identity';
+import { parseAgencyNames, type RosterEntry, type RosterIndex } from '../identity';
 import { buildT2Roster } from '../t2/roster';
 import { toCandidates } from './listing-candidates';
 import type { T3Candidate } from './types';
@@ -42,6 +42,8 @@ export interface PilotRosterOptions {
   readonly unknownStartDates: readonly string[];
   /** Extra agency e-mail domains (the ledger loader's `--agency-domain`); added to the env list. */
   readonly agencyDomains?: readonly string[] | undefined;
+  /** The agency's own names for the role rules; default: `CASTING_AGENCY_NAMES` (comma list). */
+  readonly agencyNames?: readonly string[] | undefined;
 }
 
 /** Pure part of the roster wiring: the env domains plus the placeholder dates, built the T2 way. */
@@ -54,6 +56,7 @@ export function buildPilotRoster(
   return buildT2Roster(entries, {
     agencyDomains,
     unknownStartDates: options.unknownStartDates,
+    agencyNames: options.agencyNames,
   });
 }
 
@@ -67,7 +70,8 @@ export async function loadRosterIndex(
     .map((d) => d.trim().toLowerCase())
     .filter((d) => d.length > 0);
   const domains = [...new Set([...fromEnv, ...(options.agencyDomains ?? [])])];
-  return buildPilotRoster(await loadRoster(prisma), domains, options);
+  const agencyNames = options.agencyNames ?? parseAgencyNames(process.env['CASTING_AGENCY_NAMES']);
+  return buildPilotRoster(await loadRoster(prisma), domains, { ...options, agencyNames });
 }
 
 export async function closeRealIo(): Promise<void> {

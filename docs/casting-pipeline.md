@@ -50,6 +50,10 @@ Rules:
 - One roster option set: `--agency-domain` is merged with `CASTING_AGENCY_EMAIL_DOMAINS` and set in the
   process env before any stage runs (the pilot reads only the env), and passed as a flag to t1, t2 and load.
   `--unknown-start-date` goes to t2, t3, load and fusion.
+- `CASTING_AGENCY_NAMES` (comma list, any case; env only, no flag) names the agency itself for the role
+  rules: the bare name is a label (no role), "<name> Lead" reads as "Account Lead". It is read by the load
+  and pilot roster and by fusion (`parseAgencyNames`); unset = no agency-specific rule. Never put a real
+  agency name in the repo: it is a job env var.
 - All argv is built and validated with the stages' own parsers (`parseT1Args`, `parseT2Args`,
   `parsePilotArgs`, `parseLoadArgs`, `parseFusionArgs`) before any stage starts. Unknown flags are errors.
 - A "full" T3 run is the pilot driver with `--sample-size` at least the pool (a smaller pool runs whole). The
