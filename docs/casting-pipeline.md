@@ -270,14 +270,19 @@ cell count as `--expect-cells`/`--max-cells` and the share as `--max-usd`, with 
 (model preflight, lock, paid-twice by cell, ledger outside the repo). The share is a ceiling, not the
 estimate; actual spend per execution is bounded by the budget, not predicted.
 
-In the cloud: the job `gub-drive-sync-casting-<env>` is created as an inert shell by `scripts/setup-gcp.sh` (run once by the owner) and updated by the
-last step of `.github/workflows/deploy.yml` with the same image, `--command node --args dist/src/casting/maintain/job-main.js`,
-`DATABASE_URL` and the Cloud SQL attachment of the existing job, the existing runtime SA, `NODE_ENV=production`,
-`CASTING_JOB_ACCOUNT_IDS` from the GitHub Environment variable of the same name, and `CASTING_JOB_APPLY=false` as a literal.
-The step skips (it never fails) when the job is not provisioned or the variable is unset. The job reads and writes the
+In the cloud: the job `gub-drive-sync-casting-<env>` is created as an inert shell by `scripts/setup-gcp.sh` (run once by the owner).
+Its configuration lives on the job itself and is set by hand (gcloud) or by infrastructure, never by Deploy: the
+env vars (`CASTING_JOB_ACCOUNT_IDS`, `CASTING_JOB_APPLY`, `CASTING_UNKNOWN_START_DATES`, any `CASTING_T3_*`), the
+`DATABASE_URL` secret, the runtime SA, the Cloud SQL attachment and the resources. The last step of
+`.github/workflows/deploy.yml` only rolls the image: `gcloud run jobs update --image <new> --command node
+--args dist/src/casting/maintain/job-main.js` (the command and args name a path inside the image, so they move with
+it), and passes no `--set-env-vars`, `--set-secrets` or other config flag. It runs on every Deploy, skips (it never
+fails) only when the job is not provisioned, and ends by printing the job's image and whether `CASTING_JOB_APPLY`
+is set (never a value). To change the job's config, update the job directly (prefer `--update-env-vars`; a
+`--set-env-vars` replaces every plain env var). The job reads and writes the
 database only (no Drive and no model call in the free stages), so it needs no Drive or Gemini secret. Flag values are
 strict: `CASTING_JOB_APPLY` is exactly `true` or `false` (the "off" in the table means `false` or unset; any other value
-refuses the job). No `CASTING_T3_*` variable is set, no Scheduler trigger exists, and no Vertex role or ledger volume is
+refuses the job). Deploy sets no `CASTING_T3_*` variable, no Scheduler trigger exists, and no Vertex role or ledger volume is
 granted: each of those is part of a later decision (a Vertex role and a persistent ledger volume only if T3 will ever be
 enabled; a narrow `run.developer` binding and a Cloud Scheduler trigger last). The D14 flags (`CASTING_JOB_APPLY`,
 `CASTING_T3_ENABLED`) are recorded in the UB decisions file.
