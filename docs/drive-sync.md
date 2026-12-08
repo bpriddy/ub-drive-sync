@@ -70,7 +70,7 @@ For ONE chunk (one Cloud Run Job execution):
                           │ Engine: setup                │
                           │ - loadEntity                 │
                           │ - read structure cache       │  ← persisted from chunk #1
-                          │ - read files cache           │  ← persisted from chunk #1
+                          │ - read the backfill queue    │  ← written by chunk #1 (D53)
                           └──────────────┬───────────────┘
                                          │
                           ┌──────────────▼───────────────┐
@@ -78,13 +78,13 @@ For ONE chunk (one Cloud Run Job execution):
                           │ - gather folders (Drive API) │ ~33s
                           │ - LLM classify folders       │ ~1m 45s
                           │ - discover files (Drive)     │ ~3 min
-                          │ - bucket by modifiedTime     │
-                          │ - persist both caches        │
+                          │ - date files (metadata only) │
+                          │ - write queue rows + line    │
                           └──────────────────────────────┘
                                          │
                           ┌──────────────▼───────────────┐
                           │ Pick this chunk's day        │
-                          │ (first activeDate > cursor)  │
+                          │ (oldest queued day)          │
                           └──────────────┬───────────────┘
                                          │
                           ┌──────────────▼───────────────────────────┐
@@ -110,10 +110,10 @@ For ONE chunk (one Cloud Run Job execution):
                           └──────────────┬───────────────────────────┘
                                          │
                           ┌──────────────▼───────────────────────────┐
-                          │ Persist cursor (account's date pointer)  │
-                          │ If this was the last activeDate:         │
+                          │ Drain the day: delete its queue rows,    │
+                          │ move each drive's cursor to it           │
+                          │ A drive with no rows left:               │
                           │   - set bootstrap_completed_at           │
-                          │   - NULL drive_bootstrap_files (~10MB)   │
                           └──────────────┬───────────────────────────┘
                                          │
                           ┌──────────────▼───────────────────────────┐
@@ -147,7 +147,7 @@ migration (`20260610100000_drive_bootstrap_cache`).
 | `drive_last_synced_at` | TIMESTAMPTZ | Latest completed forward sync. NULL until first forward chunk. |
 | `drive_activity_page_token` | TEXT | Legacy, unused by the Activity-driven forward driver: its cursor is `drive_forward_cursor_at` (TIMESTAMPTZ, the end of the last committed window). |
 | `drive_structure_classification` | JSONB | Cached `{ fingerprint, entityMap, folders, ... }`. Built by bootstrap chunk #1; reused by chunks 2..N. SURVIVES bootstrap completion; forward sync re-uses with hash invalidation. |
-| `drive_bootstrap_files` | JSONB | Cached `{ version: 2, files, activeDates }` (each file stored once; days list file ids). Built by bootstrap chunk #1; reused by chunks 2..N; parsed only by the bootstrap path; `loadEntity` never selects it (v1 paths that load whole account rows still read it). NULLed on completion (~10MB payload for a 25k-file drive, no value after). |
+| `drive_bootstrap_files` | JSONB | Deprecated (D53): the old single saved file list. No longer read; replaced by the backfill queue below. |
 | `status_markdown` | TEXT | Synthesized human-readable summary (general bullets) |
 | `status_sensitive_markdown` | TEXT | Synthesized summary, sensitive tier (per D29) |
 
@@ -207,10 +207,10 @@ an office, or none: a drive with no office is global.
 - **A run is one scope:** an account and an office, or the account's global
   drives (`drive_sync_runs.office_id`; null is global). `src/drive/scope.ts`.
 - **One timeline per scope.** The scope's drives are walked together, day by
-  day. Each drive keeps its own cursor, structure cache and files cache; a
-  file is pending while its day is past its own drive's cursor, so a drive
-  linked later still has its history read. A drive whose backfill is done is
-  forward sync's.
+  day: each run takes the oldest queued day across them (D53, below). Each
+  drive keeps its own queue, cursor and structure cache, so a drive linked
+  later still has its history read. A drive whose backfill is done is forward
+  sync's.
 - **Which record.** A scope reads and writes only its own record:
   `account_offices` / `campaign_offices` for an office, the account's and
   campaigns' own columns for global (`src/drive/record.ts`). Nothing from an
@@ -233,8 +233,8 @@ an office, or none: a drive with no office is global.
 
 The 5-minute prelude (gather folders, LLM classify, discover files) is
 identical for every chunk in a bootstrap chain — the structure doesn't
-change while the chain runs. Two JSONB columns on `accounts` cache the
-results so chunks 2..N skip the prelude.
+change while the chain runs. The structure classification is cached and the
+files are queued (D53), so chunks 2..N skip the prelude.
 
 ### `drive_structure_classification`
 
@@ -250,44 +250,47 @@ results so chunks 2..N skip the prelude.
 - Reused by chunks 2..N (currently trusted; for forward sync we'll
   re-gather + re-hash + compare).
 - Survives bootstrap completion; forward sync inherits it.
+- **A tree too large for one classify call is capped to fit**
+  (`capToFit`, `src/drive/structure.ts`, ub-drive-sync#111). If the whole
+  tree, or the tree at the configured `CLASSIFY_DEPTH_CAP_MODE` cap, would be
+  past 80% of the model's input limit (estimated at 38 tokens a folder), the
+  classifier is shown the folders down to the deepest depth that fits. Anchors
+  and their ancestors always stay. Diageo's 62,245 folders came to 2.3M
+  tokens whole, and every run failed before reading a file.
 
-### `drive_bootstrap_files`
+### The backfill queue (D53, ub-drive-sync#111)
 
-```jsonc
-{
-  "version": 2,
-  "files": [ /* TraversedFile[] — full file metadata, each file ONCE */ ],
-  "activeDates": [ /* { "date": "YYYY-MM-DD", "fileIds": [ids into files] } per active day */ ]
-}
-```
+A drive's files, dated and grouped by day, are rows of
+`account_drive_backfill_file_lists`: one per drive, day and part (a day of
+more than 2,000 files is cut into parts). `src/backfill/queue.ts`.
 
-- Built by bootstrap chunk #1, written via `persistBootstrapFilesCache`.
-- Reused by chunks 2..N as-is, read via `loadBootstrapFilesCache`. In the
-  scan core only the bootstrap path asks for it: `loadEntity` selects every
-  other `accounts` column, so structure-only and forward runs never pull the
-  blob. Account writes read back only the id. The v1 paths that load whole
-  account rows (`include` in `drive/orchestrator.ts` and `drive/discover.ts`)
-  and gub-admin's account pages still read the column, without parsing it.
-- NULLed on bootstrap completion (no value after; forward sync uses
-  Activity API).
-- The first format had no `version` key and stored every file twice (in
-  `files` and again in `activeDates[].files`). It is still read — a chain
-  started before version 2 keeps its cache — and is never written. Version 2
-  halves the bytes per file, which roughly doubles how many files fit under
-  PostgreSQL's ~255 MB jsonb limit; a much larger drive needs the cache
-  split into per-chunk rows instead of one value.
-- A cache that cannot be used (unknown version, wrong shape, a day listing
-  an id that is not in `files`) is a miss: the run logs
-  `Files cache unusable (…)`, re-discovers the files and overwrites it.
-- Rollback: a build from before version 2 reads a version-2 cache as a hit
-  and then fails on the first day (its days carry `fileIds`, not `files`).
-  Before rolling back, drop the caches that were written in the new format;
-  the next chunk re-discovers:
-
-  ```sql
-  UPDATE accounts SET drive_bootstrap_files = NULL
-  WHERE drive_bootstrap_files ->> 'version' = '2';
-  ```
+- **Written once, by the drive's first run.** It lists the drive, dates every
+  file, and writes the days before the **line** in one transaction, in
+  statements of at most 2,000 files. The line
+  (`account_drives.backfill_line`) is the start of the listing's day.
+- **Drained one day per run.** A run takes the oldest queued day across the
+  scope's drives, with all of its parts, processes it, then deletes its rows
+  and moves each drive's cursor to it. A drive with no rows left is
+  complete. A failed day stays queued for the retry.
+  `drive_sync_runs.day` records the day each run processed, and
+  `drive_file_snapshots` records each file read.
+- **Forward sync starts at the line**, so files created or edited while a
+  long backfill runs are read by its first window.
+- **A file's date is Drive's metadata, never inferred** (`src/backfill/days.ts`).
+  It's the first real date of `modifiedTime`, the photo's capture time,
+  `createdTime`, and the drive's creation date. A real date is on or after
+  2004-09-01 and no later than the listing. `modifiedTime` counts even when
+  it's earlier than `createdTime`: uploads keep the file's original edit date.
+- **Memory doesn't grow with the queue.** Nothing is held as one database
+  value. What remains is the listing, held once by the first run: 98k files
+  peak at about 520 MB, and 400k at about 1 GB
+  (`src/backfill/__tests__/queue.pg.test.ts`).
+- **Not queued:** a dryrun, `--flat`, a campaign scan and a legacy drive (no
+  `account_drives` row) list and walk their files in memory every run.
+- **`bootstrap_files`, the old single saved list, is deprecated.** It's no
+  longer read. A drive part-way through on it is listed again; days up to its
+  cursor are not queued again. Its value is cleared when the drive's queue is
+  written or its backfill completes.
 
 ### Fingerprint
 

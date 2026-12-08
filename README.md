@@ -257,7 +257,8 @@ else Drive-sync is wiped** in one transaction — child campaigns, all their
 changes/proposals/scan-logs/snapshots, the `drive_sync_runs` queue,
 `access_grants` (account + campaign), the account's `audit_log` entries, and every
 account sync/cache column (`drive_bootstrap_cursor`,
-`drive_structure_classification`, `drive_bootstrap_files`, …). This exists
+`drive_structure_classification`, `drive_bootstrap_files`, …), and each
+drive's backfill queue and line (D53). This exists
 because the old per-account `clear` left bootstrap-cache + snapshot residue
 that silently skipped re-classification/re-extraction.
 

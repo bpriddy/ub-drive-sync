@@ -75,6 +75,8 @@ async function runForwardInner(fargs: ForwardArgs): Promise<BackfillRunResult> {
     filesProcessed: 0,
     durationMs: Date.now() - overallStart,
     finalCursorYmd: null,
+    // Forward runs process a window, not a backfill day.
+    day: null,
     activeDaysFirst: null,
     activeDaysLast: null,
     activeDaysCount: 0,
@@ -107,7 +109,14 @@ async function runForwardInner(fargs: ForwardArgs): Promise<BackfillRunResult> {
   log(`  Account: ${account.name}  (${fargs.accountId})  ·  ${scopeLabel(scope)}`);
   const events: Awaited<ReturnType<typeof queryActivityWindow>> = [];
   for (const drive of scope.drives) {
-    const from = drive.forwardCursorAt ?? drive.bootstrapCompletedAt!;
+    // The first window starts at the backfill's line (D53): files created or
+    // edited while a long backfill ran are read here. A drive listed before
+    // the line existed starts where its backfill finished, as before.
+    const from =
+      drive.forwardCursorAt ??
+      (drive.backfillLine
+        ? new Date(`${drive.backfillLine}T00:00:00Z`)
+        : drive.bootstrapCompletedAt!);
     const queryFrom = new Date(from.getTime() - OVERLAP_MS);
     log(
       `  Window (${drive.name}):  (${from.toISOString()} → ${to.toISOString()}]  (+${OVERLAP_MS / 1000}s overlap)`,

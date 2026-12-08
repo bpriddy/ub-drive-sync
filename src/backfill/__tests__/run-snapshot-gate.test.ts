@@ -12,7 +12,7 @@ const m = vi.hoisted(() => ({
   loadEntity: vi.fn(),
   processBatch: vi.fn(),
   persistCursor: vi.fn(),
-  loadBootstrapFilesCache: vi.fn(),
+  gatherFilesAuto: vi.fn(),
 }));
 
 vi.mock('../../config', () => ({ config: m.config }));
@@ -29,16 +29,13 @@ vi.mock('../structure-stage', () => ({
     folderPathById: new Map(),
   })),
 }));
-vi.mock('../days', async (importActual) => ({
-  ...(await importActual<typeof import('../days')>()),
-  persistCursor: m.persistCursor,
-  persistBootstrapFilesCache: vi.fn(),
-  loadBootstrapFilesCache: m.loadBootstrapFilesCache,
+vi.mock('../discovery', () => ({
+  gatherFilesAuto: m.gatherFilesAuto,
+  gatherFilesRecursive: vi.fn(),
 }));
+vi.mock('../../drive/client', () => ({ driveStartTime: vi.fn(async () => null) }));
 // The per-drive state (D48), recorded as the account-level calls were.
 vi.mock('../../drive/scope', () => ({
-  loadDriveFiles: (accountId: string) => m.loadBootstrapFilesCache(accountId),
-  persistDriveFiles: vi.fn(),
   persistDriveCursor: (accountId: string, _drive: unknown, ymd: string, done: boolean) =>
     m.persistCursor(accountId, ymd, done),
 }));
@@ -59,9 +56,8 @@ vi.mock('../../scan/timing', () => ({
 
 import { runBackfill } from '../run';
 
-// One cached active day: chunk 2..N of a bootstrap chain reads the file list
-// from the account row (loadBootstrapFilesCache), so no Drive discovery is
-// involved.
+// One active day on a legacy drive (no account_drives row): the run lists it
+// and walks it in memory.
 const DAY = '2026-09-01';
 const FILE = {
   id: 'f1',
@@ -93,7 +89,7 @@ const run = (over: { dryrun?: boolean; driveSyncRunId?: string } = {}) =>
   });
 
 beforeEach(() => {
-  for (const fn of [m.loadEntity, m.processBatch, m.persistCursor, m.loadBootstrapFilesCache])
+  for (const fn of [m.loadEntity, m.processBatch, m.persistCursor, m.gatherFilesAuto])
     fn.mockReset();
   m.config.SNAPSHOT_WRITE_FAILURE_LIMIT = 0;
   m.loadEntity.mockResolvedValue({
@@ -115,16 +111,14 @@ beforeEach(() => {
           name: 'Acme',
           bootstrapCursor: null,
           bootstrapCompletedAt: null,
+          backfillLine: null,
           forwardCursorAt: null,
           structureClassification: null,
         },
       ],
     },
   });
-  m.loadBootstrapFilesCache.mockResolvedValue({
-    files: [FILE],
-    activeDates: [{ date: DAY, files: [FILE] }],
-  });
+  m.gatherFilesAuto.mockResolvedValue([FILE]);
   m.processBatch.mockResolvedValue(outcome(0));
 });
 

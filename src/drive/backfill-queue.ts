@@ -467,6 +467,8 @@ async function processOne(req: {
           status: 'completed',
           completedAt: new Date(),
           filesProcessed: result.filesProcessed,
+          // The backfill day this run scanned (D53); null for forward runs.
+          day: result.day ? new Date(`${result.day}T00:00:00Z`) : null,
           logSummary: tailLogSummary(captureLog),
           nextAttemptAt: null,
           errorMessage: null,
@@ -490,6 +492,7 @@ async function processOne(req: {
         mode: req.mode,
         scansProcessed: result.scansProcessed,
         filesProcessed: result.filesProcessed,
+        day: result.day,
         finalCursorYmd: result.finalCursorYmd,
         bootstrapCompleted: result.bootstrapCompleted,
         durationMs: result.durationMs,

@@ -22,6 +22,7 @@ export function legacyScope(ctx: CtxWithoutScope): SyncScope {
         name: ctx.accountName,
         bootstrapCursor: ctx.driveBootstrapCursor,
         bootstrapCompletedAt: null,
+        backfillLine: null,
         forwardCursorAt: null,
         structureClassification: ctx.driveStructureClassification,
       },

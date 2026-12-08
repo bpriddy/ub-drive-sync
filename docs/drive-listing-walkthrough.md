@@ -22,7 +22,7 @@ forward-all ─► backfill-queue.processOne ─► runForward (src/forward/run.
 
 backfill-pending ─► processOne ─► runBackfill (src/backfill/run.ts)   (bootstrap chain)
   ├─ resolveAccountStructure(trustCache=true)  → gatherFolders only on a cache miss (chunk 1)
-  └─ Discover files, only when accounts.drive_bootstrap_files is NULL (chunk 1)
+  └─ Discover files, only when the drive has no backfill queue yet (chunk 1, D53)
        ├─ gatherFilesAuto(root)                (src/backfill/discovery.ts)
        │    ├─ probeFolder(root)
        │    ├─ root IS the drive  → listSharedDriveFiles(driveId, orderBy createdTime)

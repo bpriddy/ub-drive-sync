@@ -30,7 +30,15 @@ vi.mock('../../ai', async (importActual) => ({
   },
 }));
 
-import { classifyFolders } from '../structure';
+import {
+  CLASSIFY_FIT_SHARE,
+  CLASSIFY_INPUT_TOKEN_LIMIT,
+  capFolderTree,
+  capToFit,
+  classifyFolders,
+  estimateClassifyTokens,
+  type FolderNode,
+} from '../structure';
 import { ACCOUNT_NAME, ANCHORS, FOLDERS, ROOT_ID } from './fixtures/folder-tree';
 
 async function promptFor(depthCap?: number): Promise<string> {
@@ -138,5 +146,56 @@ describe('classify prompt depth cap', () => {
       },
       '[drive.structure] classify tree capped',
     );
+  });
+});
+
+describe('a tree too large for one call (ub-drive-sync#111)', () => {
+  /** A wide tree: `perLevel` folders at each depth from 1 to `depth`, chained. */
+  function wideTree(depth: number, perLevel: number): FolderNode[] {
+    const out: FolderNode[] = [];
+    for (let i = 0; i < perLevel; i++) {
+      let parentId: string | null = null;
+      for (let d = 1; d <= depth; d++) {
+        const id = `f${i}-${d}`;
+        out.push({ id, name: `Folder ${i}-${d}`, path: id, depth: d, parentId });
+        parentId = id;
+      }
+    }
+    return out;
+  }
+
+  it('fits as it is: no cap', () => {
+    expect(capToFit(wideTree(4, 100), undefined, [])).toBeNull();
+  });
+
+  it('caps at the deepest depth whose shown folders fit', () => {
+    // 6 levels of 5,000: 30,000 folders, ~1.14M tokens whole; 4 levels fit.
+    const tree = wideTree(6, 5000);
+    const fit = capToFit(tree, undefined, []);
+    expect(fit).toBe(4);
+    const shown = capFolderTree(tree, fit!, []).folders.length;
+    expect(estimateClassifyTokens(shown)).toBeLessThanOrEqual(
+      CLASSIFY_INPUT_TOKEN_LIMIT * CLASSIFY_FIT_SHARE,
+    );
+  });
+
+  it('cuts deeper than a configured cap when that cap does not fit', () => {
+    expect(capToFit(wideTree(6, 5000), 5, [])).toBe(4);
+    expect(capToFit(wideTree(6, 5000), 3, [])).toBeNull();
+  });
+
+  it('the classify prompt shows only the folders that fit', async () => {
+    m.prompts.length = 0;
+    const tree = wideTree(6, 5000);
+    await classifyFolders({
+      accountId: 'acc-1',
+      accountName: 'Wide',
+      rootFolderId: 'root',
+      folders: tree,
+      existingCampaigns: [],
+    });
+    const prompt = m.prompts[0]!;
+    expect(prompt).toContain('[id: f0-4]');
+    expect(prompt).not.toContain('[id: f0-5]');
   });
 });

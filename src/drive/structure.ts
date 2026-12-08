@@ -67,6 +67,36 @@ export function estimateClassifyTokens(shownFolders: number): number {
   return shownFolders * CLASSIFY_TOKENS_PER_FOLDER;
 }
 
+/**
+ * The share of the input limit a classify prompt is sized to: the per-folder
+ * estimate is only an average, so a tree is cut with room to spare.
+ */
+export const CLASSIFY_FIT_SHARE = 0.8;
+
+/**
+ * The cap that fits a tree in one classify call (ub-drive-sync#111): null
+ * when the tree, capped at `cap` (or whole), already fits; otherwise the
+ * deepest cap at which the shown folders fit. Diageo's 62,245 folders came to
+ * 2.3M tokens whole, past the 1M limit, so every run failed before reading a
+ * file. Anchors and their ancestors always stay shown; if even a cap of 1
+ * doesn't fit, 1.
+ */
+export function capToFit(
+  folders: FolderNode[],
+  cap: number | undefined,
+  keepIds: readonly string[],
+): number | null {
+  const budget = CLASSIFY_INPUT_TOKEN_LIMIT * CLASSIFY_FIT_SHARE;
+  const shownAt = (c: number | undefined): number =>
+    c === undefined ? folders.length : capFolderTree(folders, c, keepIds).folders.length;
+  if (estimateClassifyTokens(shownAt(cap)) <= budget) return null;
+  const deepest = folders.reduce((d, f) => Math.max(d, f.depth), 0);
+  for (let c = Math.min(cap ?? deepest, deepest) - 1; c >= 1; c--) {
+    if (estimateClassifyTokens(shownAt(c)) <= budget) return c;
+  }
+  return 1;
+}
+
 // ── Public types ─────────────────────────────────────────────────────────────
 
 export interface FolderNode {
@@ -428,14 +458,23 @@ export async function classifyFolders(args: {
     };
   }
 
-  const capped =
-    args.depthCap === undefined
-      ? null
-      : capFolderTree(
-          folders,
-          args.depthCap,
-          args.existingCampaigns.map((a) => a.driveFolderId),
-        );
+  const anchorIds = args.existingCampaigns.map((a) => a.driveFolderId);
+  // A tree too big for one call is capped until it fits, whatever
+  // CLASSIFY_DEPTH_CAP_MODE says: whole, it can only fail.
+  const fitCap = capToFit(folders, args.depthCap, anchorIds);
+  if (fitCap !== null) {
+    logger.warn(
+      {
+        accountId: args.accountId,
+        folders: folders.length,
+        depthCap: args.depthCap ?? null,
+        fitCap,
+      },
+      '[drive.structure] classify tree too large for one call — capped to fit',
+    );
+  }
+  const depthCap = fitCap ?? args.depthCap;
+  const capped = depthCap === undefined ? null : capFolderTree(folders, depthCap, anchorIds);
   const prompt = buildPrompt({
     accountName: args.accountName,
     rootFolderId: args.rootFolderId,
@@ -447,7 +486,7 @@ export async function classifyFolders(args: {
     logger.info(
       {
         accountId: args.accountId,
-        depthCap: args.depthCap,
+        depthCap,
         shownFolders: capped.folders.length,
         hiddenFolders: folders.length - capped.folders.length,
         promptChars: prompt.length,
