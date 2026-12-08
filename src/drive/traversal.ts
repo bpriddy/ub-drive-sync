@@ -7,7 +7,7 @@
  * Depth is capped as a safety rail — folders in practice are shallow.
  */
 
-import { listFolderChildren } from './client';
+import { listFolderChildren, photoTaken } from './client';
 import { contentMarkers } from './file-markers';
 import { MAX_DEPTH } from './folder-tree';
 import type { TraversedFile } from './types';
@@ -113,6 +113,7 @@ async function* walk(
       modifiedTime: child.modifiedTime ?? null,
       modifiedByEmail: child.lastModifyingUser?.emailAddress ?? null,
       createdTime: child.createdTime ?? null,
+      ...photoTaken(child),
       size: child.size ? Number(child.size) : null,
       isFolder,
       ...(child.shortcutDetails?.targetId && child.shortcutDetails?.targetMimeType

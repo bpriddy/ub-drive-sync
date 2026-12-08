@@ -16,6 +16,7 @@
  *   - drive_sync_runs (queue) → a pending/running row blocks re-trigger (409).
  *
  * DELETES (all scoped to the account + its campaigns):
+ *   account_drive_backfill_file_lists (each drive's backfill queue, D53),
  *   drive_change_proposals, drive_scan_logs, drive_file_snapshots,
  *   drive_sync_runs, campaign_changes, campaigns, account_changes,
  *   access_grants (account- AND campaign-scoped), audit_log (the account's entries).
@@ -52,6 +53,7 @@ export interface ClearAccountResult {
   counts: {
     campaigns: number;
     accessGrants: number;
+    backfillFileLists: number;
     driveChangeProposals: number;
     driveScanLogs: number;
     driveFileSnapshots: number;
@@ -104,34 +106,46 @@ export async function clearAccountComplete(opts: ClearAccountOptions): Promise<C
   const grantIds = grants.map((g) => g.id);
 
   // Counts (also the dry-run report). Cheap targeted counts.
-  const [proposals, scanLogs, snapshots, syncRuns, campaignChanges, accountChanges, auditEntries] =
-    await Promise.all([
-      prisma.driveChangeProposal.count({
-        where: { OR: [{ accountId: account.id }, { campaignId: { in: campaignIds } }] },
-      }),
-      prisma.driveScanLog.count({
-        where: { OR: [{ accountId: account.id }, { campaignId: { in: campaignIds } }] },
-      }),
-      prisma.driveFileSnapshot.count({
-        where: { OR: [{ accountId: account.id }, { campaignId: { in: campaignIds } }] },
-      }),
-      prisma.driveSyncRun.count({ where: { accountId: account.id } }),
-      prisma.campaignChange.count({ where: { campaignId: { in: campaignIds } } }),
-      prisma.accountChange.count({ where: { accountId: account.id } }),
-      prisma.auditLog.count({
-        where: {
-          OR: [
-            { entityType: 'campaign', entityId: { in: campaignIds } },
-            { entityType: 'account', entityId: account.id },
-            { entityType: 'access_grant', entityId: { in: grantIds } },
-          ],
-        },
-      }),
-    ]);
+  const [
+    backfillFileLists,
+    proposals,
+    scanLogs,
+    snapshots,
+    syncRuns,
+    campaignChanges,
+    accountChanges,
+    auditEntries,
+  ] = await Promise.all([
+    prisma.accountDriveBackfillFileList.count({
+      where: { accountDrive: { accountId: account.id } },
+    }),
+    prisma.driveChangeProposal.count({
+      where: { OR: [{ accountId: account.id }, { campaignId: { in: campaignIds } }] },
+    }),
+    prisma.driveScanLog.count({
+      where: { OR: [{ accountId: account.id }, { campaignId: { in: campaignIds } }] },
+    }),
+    prisma.driveFileSnapshot.count({
+      where: { OR: [{ accountId: account.id }, { campaignId: { in: campaignIds } }] },
+    }),
+    prisma.driveSyncRun.count({ where: { accountId: account.id } }),
+    prisma.campaignChange.count({ where: { campaignId: { in: campaignIds } } }),
+    prisma.accountChange.count({ where: { accountId: account.id } }),
+    prisma.auditLog.count({
+      where: {
+        OR: [
+          { entityType: 'campaign', entityId: { in: campaignIds } },
+          { entityType: 'account', entityId: account.id },
+          { entityType: 'access_grant', entityId: { in: grantIds } },
+        ],
+      },
+    }),
+  ]);
 
   const counts: ClearAccountResult['counts'] = {
     campaigns: campaignIds.length,
     accessGrants: grantIds.length,
+    backfillFileLists,
     driveChangeProposals: proposals,
     driveScanLogs: scanLogs,
     driveFileSnapshots: snapshots,
@@ -157,6 +171,9 @@ export async function clearAccountComplete(opts: ClearAccountOptions): Promise<C
   //    the immutability trigger and rolls the whole thing back. ────────────
   await prisma.$transaction(
     async (tx) => {
+      await tx.accountDriveBackfillFileList.deleteMany({
+        where: { accountDrive: { accountId: account.id } },
+      });
       await tx.driveChangeProposal.deleteMany({
         where: { OR: [{ accountId: account.id }, { campaignId: { in: campaignIds } }] },
       });
@@ -211,6 +228,7 @@ export async function clearAccountComplete(opts: ClearAccountOptions): Promise<C
           forwardCursorAt: null,
           structureClassification: Prisma.JsonNull,
           bootstrapFiles: Prisma.JsonNull,
+          backfillLine: null,
           lastRunAt: null,
         },
       });

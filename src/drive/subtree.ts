@@ -23,7 +23,12 @@
  */
 
 import type { drive_v3 } from 'googleapis';
-import { FlatListingUnavailableError, listAllFoldersInDrive, listDriveFilesFlat } from './client';
+import {
+  FlatListingUnavailableError,
+  listAllFoldersInDrive,
+  listDriveFilesFlat,
+  photoTaken,
+} from './client';
 import { contentMarkers } from './file-markers';
 import {
   buildTreeFromFlat,
@@ -104,6 +109,7 @@ function toTraversedFile(f: drive_v3.Schema$File, path: string): TraversedFile {
     modifiedTime: f.modifiedTime ?? null,
     modifiedByEmail: f.lastModifyingUser?.emailAddress ?? null,
     createdTime: f.createdTime ?? null,
+    ...photoTaken(f),
     size: f.size ? Number(f.size) : null,
     isFolder: false,
     ...(f.shortcutDetails?.targetId && f.shortcutDetails?.targetMimeType

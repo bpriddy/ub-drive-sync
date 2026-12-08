@@ -23,6 +23,12 @@ export interface TraversedFile {
    * that don't request the field.
    */
   createdTime: string | null;
+  /**
+   * When a photo was taken (Drive's imageMediaMetadata.time), as ISO 8601.
+   * Images only; absent when Drive has none. Dates the file when its
+   * modifiedTime is not a real date (gcp-universal-backend D53).
+   */
+  imageTakenTime?: string;
   size: number | null;
   /** True when this file is itself a folder (children were walked). */
   isFolder: boolean;

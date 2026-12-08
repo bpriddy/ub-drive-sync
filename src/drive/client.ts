@@ -173,7 +173,21 @@ export async function driveClient(): Promise<drive_v3.Drive> {
 
 /** Fields we always request on a file. */
 export const FILE_FIELDS =
-  'id,name,mimeType,parents,modifiedTime,createdTime,size,lastModifyingUser(emailAddress,displayName),shortcutDetails(targetId,targetMimeType)';
+  'id,name,mimeType,parents,modifiedTime,createdTime,imageMediaMetadata(time),size,lastModifyingUser(emailAddress,displayName),shortcutDetails(targetId,targetMimeType)';
+
+/**
+ * A photo's capture time as ISO 8601, from Drive's EXIF-style
+ * `imageMediaMetadata.time` ("2019:06:01 12:30:00", no timezone: read as UTC).
+ * Spread into a TraversedFile; empty when Drive gave none or it doesn't parse.
+ */
+export function photoTaken(f: drive_v3.Schema$File): { imageTakenTime?: string } {
+  const m = /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(
+    f.imageMediaMetadata?.time ?? '',
+  );
+  if (!m) return {};
+  const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.000Z`;
+  return Number.isNaN(Date.parse(iso)) ? {} : { imageTakenTime: iso };
+}
 
 /** Drive's content markers, read by the unchanged-content gate (src/scan/content-gate.ts). */
 export const CONTENT_MARKER_FIELDS = 'version,md5Checksum,headRevisionId,trashed';
@@ -423,6 +437,31 @@ export async function probeFolder(folderId: string): Promise<SharedDriveProbe> {
 }
 
 /**
+ * When a drive (or folder) was created: a shared drive's own creation time,
+ * else the folder's createdTime. The last fallback for dating a file whose
+ * metadata holds no real date (gcp-universal-backend D53). Null when Drive
+ * gives neither.
+ */
+export async function driveStartTime(folderId: string): Promise<string | null> {
+  const client = await driveClient();
+  const probe = await probeFolder(folderId);
+  if (probe.isSharedDriveRoot && probe.driveId) {
+    try {
+      const res = await driveLimiter.run(() =>
+        client.drives.get({ driveId: probe.driveId!, fields: 'createdTime' }),
+      );
+      if (res.data.createdTime) return res.data.createdTime;
+    } catch (err) {
+      if (!isListingUnavailableError(err)) throw err;
+    }
+  }
+  const res = await driveLimiter.run(() =>
+    client.files.get({ fileId: folderId, fields: 'createdTime', supportsAllDrives: true }),
+  );
+  return res.data.createdTime ?? null;
+}
+
+/**
  * Flat-list every non-folder file in a shared drive, paginated and
  * (optionally) ordered. ONLY valid for shared-drive ids. A folder inside a
  * drive uses listSubtreeFiles (drive/subtree.ts) instead, which lists the
@@ -473,6 +512,7 @@ export async function listSharedDriveFiles(
         modifiedTime: f.modifiedTime ?? null,
         modifiedByEmail: f.lastModifyingUser?.emailAddress ?? null,
         createdTime: f.createdTime ?? null,
+        ...photoTaken(f),
         size: f.size ? Number(f.size) : null,
         isFolder: false,
         ...(f.shortcutDetails?.targetId && f.shortcutDetails?.targetMimeType

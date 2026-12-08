@@ -16,12 +16,8 @@
 
 import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
-import {
-  decodeBootstrapFilesCache,
-  encodeBootstrapFilesCache,
-  ymdFromDate,
-} from '../backfill/days';
-import type { BootstrapFilesCache, StructureCache } from '../backfill/days';
+import { ymdFromDate } from '../backfill/days';
+import type { StructureCache } from '../backfill/days';
 
 export interface ScopeDrive {
   /** account_drives.id; null for a legacy drive (the account's own columns). */
@@ -32,6 +28,12 @@ export interface ScopeDrive {
   /** Last processed day, YYYY-MM-DD, or null. */
   bootstrapCursor: string | null;
   bootstrapCompletedAt: Date | null;
+  /**
+   * The start of the day the backfill listed the drive, YYYY-MM-DD (D53): the
+   * backfill covers the days before it, forward sync starts from it. Null
+   * until the drive is listed, and always for a legacy drive.
+   */
+  backfillLine: string | null;
   forwardCursorAt: Date | null;
   structureClassification: unknown;
 }
@@ -63,6 +65,7 @@ export async function loadScope(accountId: string, officeId: string | null): Pro
         name: true,
         bootstrapCursor: true,
         bootstrapCompletedAt: true,
+        backfillLine: true,
         forwardCursorAt: true,
         structureClassification: true,
       },
@@ -82,6 +85,7 @@ export async function loadScope(accountId: string, officeId: string | null): Pro
       name: d.name ?? d.driveFolderId,
       bootstrapCursor: ymdFromDate(d.bootstrapCursor),
       bootstrapCompletedAt: d.bootstrapCompletedAt,
+      backfillLine: ymdFromDate(d.backfillLine),
       forwardCursorAt: d.forwardCursorAt,
       structureClassification: d.structureClassification,
     })),
@@ -105,6 +109,7 @@ export async function loadScope(accountId: string, officeId: string | null): Pro
         name: a.name,
         bootstrapCursor: ymdFromDate(a.driveBootstrapCursor),
         bootstrapCompletedAt: a.driveBootstrapCompletedAt,
+        backfillLine: null,
         forwardCursorAt: a.driveForwardCursorAt,
         structureClassification: a.driveStructureClassification,
       });
@@ -141,8 +146,8 @@ export async function accountFolderIds(accountId: string): Promise<string[]> {
 
 // ── Per-drive state ──────────────────────────────────────────────────────────
 //
-// RETURNING only the id on account updates: by default Prisma reads back
-// every column, drive_bootstrap_files included (~19 MiB on a large drive).
+// RETURNING only the id on updates: by default Prisma reads back every column,
+// the old saved file list (bootstrap_files) included.
 
 async function writeDrive(
   accountId: string,
@@ -163,7 +168,8 @@ async function writeDrive(
 
 /**
  * A drive's bootstrap cursor; with `completed`, its bootstrap is done and its
- * files cache is freed. Structure classification stays for forward sync.
+ * old saved file list is freed. Structure classification stays for forward
+ * sync. Queue-backed drives are drained by drainDay (backfill/queue.ts).
  */
 export async function persistDriveCursor(
   accountId: string,
@@ -206,36 +212,6 @@ export async function persistDriveStructure(
     { driveStructureClassification: json },
   );
   drive.structureClassification = cache;
-}
-
-/** A drive's files cache; read only by the bootstrap path (it grows with the drive). */
-export async function loadDriveFiles(
-  accountId: string,
-  drive: ScopeDrive,
-): Promise<BootstrapFilesCache | null> {
-  const raw = drive.id
-    ? (
-        await prisma.accountDrive.findUnique({
-          where: { id: drive.id },
-          select: { bootstrapFiles: true },
-        })
-      )?.bootstrapFiles
-    : (
-        await prisma.account.findUnique({
-          where: { id: accountId },
-          select: { driveBootstrapFiles: true },
-        })
-      )?.driveBootstrapFiles;
-  return decodeBootstrapFilesCache(raw ?? null);
-}
-
-export async function persistDriveFiles(
-  accountId: string,
-  drive: ScopeDrive,
-  cache: BootstrapFilesCache,
-): Promise<void> {
-  const json = encodeBootstrapFilesCache(cache) as unknown as Prisma.InputJsonValue;
-  await writeDrive(accountId, drive, { bootstrapFiles: json }, { driveBootstrapFiles: json });
 }
 
 /** A drive's forward cursor, and when it last synced. */

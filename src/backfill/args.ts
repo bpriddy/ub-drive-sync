@@ -73,7 +73,15 @@ export interface BackfillRunResult {
   durationMs: number;
   /** Cursor at the end of the run, YYYY-MM-DD. Null if it stayed unchanged. */
   finalCursorYmd: string | null;
-  /** Active-days range across the discovered file set. Null if no files. */
+  /**
+   * The day this run scanned, YYYY-MM-DD (D53): recorded on the queue row as
+   * drive_sync_runs.day. Null when no day was scanned.
+   */
+  day: string | null;
+  /**
+   * Active days left: the backfill queue's span (D53), or the discovered file
+   * set's on an in-memory walk. Null if none.
+   */
   activeDaysFirst: string | null;
   activeDaysLast: string | null;
   activeDaysCount: number;
