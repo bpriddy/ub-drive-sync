@@ -207,15 +207,30 @@ DELETE FROM campaign_changes WHERE campaign_id IN (SELECT id FROM bf_new_campaig
 DELETE FROM campaigns WHERE id IN (SELECT id FROM bf_new_campaigns);
 
 -- ── 3. Office rows the backfill created that are now empty ─────────────
+-- Only rows on a record whose fields this script just restored: the office
+-- row was there for the backfill's write alone. An office row a person made
+-- (a campaign put in an office, with nothing else on it yet) is never
+-- touched: 2026-12-08's run deleted two such rows before this was narrowed,
+-- and they were put back.
 DELETE FROM campaign_offices co USING bf_params p
 WHERE co.created_at >= p.since
-  AND co.campaign_id IN (SELECT id FROM campaigns WHERE account_id IN (SELECT account_id FROM bf_accounts))
+  AND EXISTS (SELECT 1 FROM bf_camp_restore r
+              WHERE r.campaign_id = co.campaign_id AND r.office_id = co.office_id)
+  AND NOT EXISTS (SELECT 1 FROM campaign_changes ch
+                  WHERE ch.campaign_id = co.campaign_id AND ch.changed_by <> p.sys
+                    AND ch.changed_at >= p.since)
   AND co.status_markdown IS NULL AND co.status_sensitive_markdown IS NULL
-  AND co.awarded_at IS NULL AND co.live_at IS NULL AND co.ends_at IS NULL;
+  AND co.awarded_at IS NULL AND co.live_at IS NULL AND co.ends_at IS NULL
+  AND co.status IS NULL AND co.budget IS NULL;
 
 DELETE FROM account_offices ao USING bf_params p
 WHERE ao.created_at >= p.since
-  AND ao.account_id IN (SELECT account_id FROM bf_accounts)
+  AND EXISTS (SELECT 1 FROM bf_acct_restore r
+              WHERE r.account_id = ao.account_id AND r.office_id = ao.office_id)
+  AND NOT EXISTS (SELECT 1 FROM account_changes ch
+                  WHERE ch.account_id = ao.account_id AND ch.changed_by <> p.sys
+                    AND ch.changed_at >= p.since
+                    AND ch.office_id IS NOT DISTINCT FROM ao.office_id)
   AND ao.status_markdown IS NULL AND ao.status_sensitive_markdown IS NULL
   AND ao.account_exec_staff_id IS NULL
   AND ao.primary_contact_name IS NULL AND ao.primary_contact_email IS NULL;
