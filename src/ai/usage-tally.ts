@@ -7,6 +7,7 @@
  * output, so `outputTokens + thoughtsTokens` is the output side of the cost.
  */
 import type { LlmUsage } from './ai.types';
+import { taskSlot } from '../sched/context';
 
 export interface TagUsageTotals {
   calls: number;
@@ -18,13 +19,23 @@ export interface TagUsageTotals {
   maxTokensFinishes: number;
 }
 
-const totals = new Map<string, TagUsageTotals>();
+const processTotals = new Map<string, TagUsageTotals>();
+
+/**
+ * Inside a task (D54) the tally lives in the task's slot, created on first
+ * use, so concurrent days count only their own calls; outside one it is the
+ * process-wide tally.
+ */
+function currentTotals(): Map<string, TagUsageTotals> {
+  return taskSlot('ai.usage-tally', () => new Map<string, TagUsageTotals>()) ?? processTotals;
+}
 
 export function recordLlmUsage(
   tag: string | undefined,
   usage: LlmUsage | undefined,
   finishReason: string | null,
 ): void {
+  const totals = currentTotals();
   const key = tag ?? '(untagged)';
   let t = totals.get(key);
   if (!t) {
@@ -47,12 +58,12 @@ export function recordLlmUsage(
 }
 
 export function resetLlmUsage(): void {
-  totals.clear();
+  currentTotals().clear();
 }
 
 /** One row per tag, largest output side (output + thoughts) first. */
 export function llmUsageByTag(): Array<{ tag: string } & TagUsageTotals> {
-  return Array.from(totals, ([tag, t]) => ({ tag, ...t })).sort(
+  return Array.from(currentTotals(), ([tag, t]) => ({ tag, ...t })).sort(
     (a, b) => b.outputTokens + b.thoughtsTokens - (a.outputTokens + a.thoughtsTokens),
   );
 }
