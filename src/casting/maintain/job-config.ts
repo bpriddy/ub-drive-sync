@@ -161,12 +161,16 @@ export function freeArgv(config: JobConfig, accountId: string): string[] {
 export const ledgerDirFor = (base: string, accountId: string, day: string): string =>
   `${base}/${accountId}/${day}`;
 
-/** The T3 plan pass of one account: the whole delta, no write, no model. */
+/**
+ * The T3 plan pass of one account: the whole delta, no write, no model. It reads the documents
+ * (`--read-text`, Drive only, $0) so the estimate is complete: the job pays only a complete one.
+ */
 export function t3PlanArgv(config: JobConfig, accountId: string, ledgerDir: string): string[] {
   return [
     '--account-id',
     accountId,
     '--incremental',
+    '--read-text',
     '--window-years',
     String(config.windowYears),
     '--stages',
