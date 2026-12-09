@@ -6,10 +6,11 @@
 // fast as the APIs answered, a 429 burst then failed files outright, and the
 // only retry was gaxios' own three quick ones.
 //
-// Each API has its own per-user quota, so each gets its own pacer. Unlike
-// DriveRateLimiter, a pacer spaces call STARTS and does not hold its slot
-// for the call's duration: parallel workers keep their parallelism (H2
-// changes no concurrency), only the request rate is capped.
+// Each API has its own per-user quota, so each gets its own pacer. A pacer
+// spaces call STARTS and does not hold its slot for the call's duration:
+// parallel workers keep their parallelism (H2 changes no concurrency), only
+// the request rate is capped. Since D54 the Drive limiter paces its starts
+// with one too, plus an in-flight cap (client.ts).
 
 import { jitteredDelayMs } from '../backoff';
 import { logger } from '../logger';
@@ -29,6 +30,11 @@ export class StartRatePacer {
     const startAt = Math.max(now, this.nextStartAt);
     this.nextStartAt = startAt + this.minIntervalMs;
     if (startAt > now) await new Promise((resolve) => setTimeout(resolve, startAt - now));
+  }
+
+  /** How long a caller acquiring now would wait, 0 if it could start at once. Reserves nothing. */
+  delayUntilNextMs(): number {
+    return Math.max(0, this.nextStartAt - Date.now());
   }
 }
 

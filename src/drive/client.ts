@@ -33,6 +33,9 @@ import { jitteredDelayMs } from '../backoff';
 import { isRateLimitError, RequestTimeoutError, withTransientRetry } from './retry';
 import { buildBotOAuthClient } from '../workspace';
 import { contentMarkers } from './file-markers';
+import { StartRatePacer } from './pacing';
+import { currentPriority } from '../sched/context';
+import type { LimitsObserver } from '../sched/types';
 
 // Re-exported: the classifier lives in the config-free ./retry so the scan
 // core can classify a failure without the client's auth imports.
@@ -42,98 +45,147 @@ const DRIVE_READONLY_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 
 // ── Proactive rate limiting ──────────────────────────────────────────────────
 //
-// Drive API enforces a per-user request rate (default ~1000 / 100s, i.e.
-// ~10 sustained / second). The backfill engine bursts paginated
-// `files.list` calls back-to-back at the start of every Job execution —
-// structure scan (~32 calls for a 6320-folder shared drive) plus file
-// discovery (~127 calls for 25K files). At full unconstrained burst the
-// googleapis library will issue these as fast as Drive can respond
-// (50-200ms per call), which can momentarily exceed the per-100s window
-// and trip a 403 `userRateLimitExceeded`.
+// Drive API enforces a per-user request rate (12,000 / min per user per
+// project; real-world enforcement is often tighter: bot user quotas,
+// sliding-window edges, other processes sharing the bot user). The backfill
+// engine bursts paginated `files.list` calls back-to-back at the start of
+// every Job execution, and a day's file workers each fire metadata and media
+// calls; at an unconstrained burst these trip a 403 `userRateLimitExceeded`.
 //
-// Proactive throttle (this) is the right pattern, not reactive retry:
-// we space calls so the limit is never approached. Every Drive API call
-// site funnels through `driveLimiter.run(...)` which guarantees a
-// minimum interval between consecutive calls. Sequential by design —
-// concurrent callers queue up behind whoever's currently waiting.
+// Proactive throttle (this) is the right pattern, not reactive retry: every
+// Drive API call site funnels through the process limiter, which
+//   - paces call STARTS at `callsPerSec` (a StartRatePacer: the start slot
+//     is reserved synchronously and not held for the call's duration), and
+//   - caps calls in flight at `maxInFlight`.
+// Before D54 the limiter held its slot for the whole call and then waited
+// out the interval, so no two Drive calls ever overlapped (ub-drive-sync#115).
 //
-// Cost: ~125ms added per call (8 calls/sec). For the largest account's
-// ~159 startup calls = ~20s of upfront throttled wall-clock vs ~5-10s of
-// unconstrained burst. Acceptable, and we never get a 403 in steady state.
+// A caller takes its in-flight slot first, then its start slot, so start
+// reservations never pile up behind a full in-flight cap.
+
+/** Rate-limit retries, as before: 5 attempts, jittered 2 s → 4 s → 8 s → 16 s (cap 30 s). */
+const DRIVE_MAX_ATTEMPTS = 5;
+
+export interface DriveLimiterOptions {
+  callsPerSec: number;
+  maxInFlight: number;
+  /** Each call that succeeds. The adaptive controller (D54 B) wires this. */
+  onSuccess?: () => void;
+  /** Each attempt that is rate-limited, retried or not. */
+  onRateLimited?: () => void;
+  /** Measurement hooks: `acquired` once a call may start, `released` when it ends. */
+  observer?: LimitsObserver;
+}
 
 export class DriveRateLimiter {
-  private chainTail: Promise<void> = Promise.resolve();
-  private lastCallEndAt = 0;
-  private readonly minIntervalMs: number;
+  private readonly pacer: StartRatePacer;
+  private maxInFlight: number;
+  private active = 0;
+  private pending = 0;
+  /** FIFO of callers waiting for an in-flight slot. */
+  private readonly slotWaiters: Array<() => void> = [];
 
-  constructor(callsPerSec: number) {
-    this.minIntervalMs = Math.ceil(1000 / callsPerSec);
+  constructor(private readonly o: DriveLimiterOptions) {
+    this.pacer = new StartRatePacer(o.callsPerSec);
+    this.maxInFlight = clampInFlight(o.maxInFlight);
+  }
+
+  /** Calls running now (each holds an in-flight slot). */
+  get inFlight(): number {
+    return this.active;
+  }
+
+  /** Callers waiting for an in-flight slot or for their start slot. */
+  get waiting(): number {
+    return this.pending;
+  }
+
+  /**
+   * Change the in-flight cap. Raising it starts waiting callers at once;
+   * lowering it lets running calls finish and holds new ones until the
+   * count drops below the new cap.
+   */
+  setMaxInFlight(n: number): void {
+    this.maxInFlight = clampInFlight(n);
+    this.wakeWaiters();
   }
 
   async run<T>(fn: () => Promise<T>): Promise<T> {
-    // Chain ourselves after the previous call's completion so multiple
-    // concurrent .run() invocations get serialized (no thundering herd
-    // racing on lastCallEndAt).
-    const myTurn = this.chainTail;
-    let resolveMine!: () => void;
-    this.chainTail = new Promise<void>((resolve) => {
-      resolveMine = resolve;
-    });
-
-    await myTurn;
-
-    // Sleep until enough time has elapsed since the last call's end.
-    const now = Date.now();
-    const earliestStart = this.lastCallEndAt + this.minIntervalMs;
-    if (now < earliestStart) {
-      await new Promise((resolve) => setTimeout(resolve, earliestStart - now));
-    }
-
     // Defense in depth: even with pacing, transient quota throttles can
-    // slip through (bot user has tighter-than-documented quota,
-    // cumulative effects, concurrent processes sharing the bot user).
-    // Retry rate-limit errors with exponential backoff: nominal 2s → 4s →
-    // 8s → 16s (cap 30s), jittered ×[0.5, 1.5). Non-rate-limit errors
-    // propagate immediately.
-    const MAX_ATTEMPTS = 5;
-    let lastErr: unknown;
-    try {
-      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        try {
-          return await fn();
-        } catch (err) {
-          lastErr = err;
-          if (!isRateLimitError(err) || attempt === MAX_ATTEMPTS) throw err;
-          const backoffMs = jitteredDelayMs(Math.min(2000 * Math.pow(2, attempt - 1), 30_000));
-          logger.warn(
-            { attempt, MAX_ATTEMPTS, backoffMs },
-            '[drive.client] rate-limited despite pacing — backing off and retrying',
-          );
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
-        }
+    // slip through. Retry rate-limit errors with jittered exponential
+    // backoff; during the backoff the call gives up its in-flight slot, and
+    // takes a fresh one (and a fresh start slot) before trying again.
+    // Non-rate-limit errors propagate immediately.
+    for (let attempt = 1; ; attempt++) {
+      await this.acquire();
+      try {
+        const result = await fn();
+        this.o.onSuccess?.();
+        return result;
+      } catch (err) {
+        if (!isRateLimitError(err)) throw err;
+        this.o.onRateLimited?.();
+        if (attempt >= DRIVE_MAX_ATTEMPTS) throw err;
+      } finally {
+        this.release();
       }
-      throw lastErr;
+      const backoffMs = jitteredDelayMs(Math.min(2000 * Math.pow(2, attempt - 1), 30_000));
+      logger.warn(
+        { attempt, MAX_ATTEMPTS: DRIVE_MAX_ATTEMPTS, backoffMs },
+        '[drive.client] rate-limited despite pacing — backing off and retrying',
+      );
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+  }
+
+  private async acquire(): Promise<void> {
+    const waitStart = Date.now();
+    this.pending++;
+    try {
+      if (this.active < this.maxInFlight && this.slotWaiters.length === 0) this.active++;
+      else await new Promise<void>((resolve) => this.slotWaiters.push(resolve));
+      await this.pacer.acquire();
     } finally {
-      this.lastCallEndAt = Date.now();
-      resolveMine();
+      this.pending--;
+    }
+    this.o.observer?.acquired('drive', Date.now() - waitStart, 1, currentPriority());
+  }
+
+  private release(): void {
+    this.active--;
+    this.o.observer?.released('drive', 1);
+    this.wakeWaiters();
+  }
+
+  /** Hand free in-flight slots to waiters, in arrival order. */
+  private wakeWaiters(): void {
+    while (this.active < this.maxInFlight && this.slotWaiters.length > 0) {
+      this.active++;
+      this.slotWaiters.shift()!();
     }
   }
 }
 
+function clampInFlight(n: number): number {
+  return Math.max(1, Math.floor(n));
+}
+
+let driveLimiter: DriveRateLimiter | null = null;
+
 /**
- * Single shared rate limiter for ALL Drive API calls in this process.
+ * The single shared rate limiter for ALL Drive API calls in this process.
  *
- * 4 calls/sec gives 250ms spacing. Conservative vs Drive's documented
- * 10/sec per-user limit, but real-world enforcement is often tighter
- * (bot user quotas, sliding-window edges, concurrent process effects).
- * The cost is ~40s of upfront throttled wall-clock for the largest
- * account's ~159 startup calls — acceptable.
+ * 4 call starts/sec (250 ms apart) and at most 4 in flight: today's safety,
+ * conservative against the 12,000/min per-user quota until the D54 trial
+ * tunes it through config. If it still hits the limit, the retry-with-
+ * backoff inside .run() absorbs it.
  *
- * If 4/sec STILL hits the limit, the retry-with-backoff inside .run()
- * absorbs it: we wait up to 30s and try again, up to 5 attempts. The
- * chunk continues seamlessly instead of failing with HTTP 403.
+ * Built on first use, so a test that mocks ./pacing can still load this module.
  */
-const driveLimiter = new DriveRateLimiter(4);
+export function driveLimiterInstance(): DriveRateLimiter {
+  driveLimiter ??= new DriveRateLimiter({ callsPerSec: 4, maxInFlight: 4 });
+  return driveLimiter;
+}
 
 /**
  * Run a call through the shared limiter (pacing + rate-limit retry) — for
@@ -142,7 +194,7 @@ const driveLimiter = new DriveRateLimiter(4);
  *   withTransientRetry(() => runThroughDriveLimiter(() => call()))
  */
 export function runThroughDriveLimiter<T>(fn: () => Promise<T>): Promise<T> {
-  return driveLimiter.run(fn);
+  return driveLimiterInstance().run(fn);
 }
 
 // ── Drive API client (lazy singleton, OAuth-backed) ──────────────────────────
@@ -220,7 +272,7 @@ export async function listFolderChildren(folderId: string): Promise<drive_v3.Sch
   const out: drive_v3.Schema$File[] = [];
   let pageToken: string | undefined;
   do {
-    const res = await driveLimiter.run(() =>
+    const res = await driveLimiterInstance().run(() =>
       client.files.list({
         q: `'${folderId}' in parents and trashed = false`,
         fields: `nextPageToken, files(${fileFields()})`,
@@ -252,7 +304,7 @@ export async function listSubfolders(folderId: string): Promise<SubfolderNode[]>
   const out: SubfolderNode[] = [];
   let pageToken: string | undefined;
   do {
-    const res = await driveLimiter.run(() =>
+    const res = await driveLimiterInstance().run(() =>
       client.files.list({
         q: `'${folderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
         fields: 'nextPageToken, files(id,name)',
@@ -364,7 +416,7 @@ export async function listAllFoldersInDrive(
   let pageToken: string | undefined;
   do {
     const res = await withTransientRetry(() =>
-      driveLimiter.run(() =>
+      driveLimiterInstance().run(() =>
         client.files.list({
           corpora: 'drive',
           driveId,
@@ -419,7 +471,7 @@ export interface SharedDriveProbe {
 
 export async function probeFolder(folderId: string): Promise<SharedDriveProbe> {
   const client = await driveClient();
-  const res = await driveLimiter.run(() =>
+  const res = await driveLimiterInstance().run(() =>
     client.files.get({
       fileId: folderId,
       fields: 'id,driveId,mimeType',
@@ -447,7 +499,7 @@ export async function driveStartTime(folderId: string): Promise<string | null> {
   const probe = await probeFolder(folderId);
   if (probe.isSharedDriveRoot && probe.driveId) {
     try {
-      const res = await driveLimiter.run(() =>
+      const res = await driveLimiterInstance().run(() =>
         client.drives.get({ driveId: probe.driveId!, fields: 'createdTime' }),
       );
       if (res.data.createdTime) return res.data.createdTime;
@@ -455,7 +507,7 @@ export async function driveStartTime(folderId: string): Promise<string | null> {
       if (!isListingUnavailableError(err)) throw err;
     }
   }
-  const res = await driveLimiter.run(() =>
+  const res = await driveLimiterInstance().run(() =>
     client.files.get({ fileId: folderId, fields: 'createdTime', supportsAllDrives: true }),
   );
   return res.data.createdTime ?? null;
@@ -488,7 +540,7 @@ export async function listSharedDriveFiles(
   const orderBy = options.orderBy ?? 'createdTime asc';
   let pageToken: string | undefined;
   do {
-    const res = await driveLimiter.run(() =>
+    const res = await driveLimiterInstance().run(() =>
       client.files.list({
         corpora: 'drive',
         driveId,
@@ -564,7 +616,7 @@ export async function listDriveFilesFlat(
   let pageToken: string | undefined;
   do {
     const res = await withTransientRetry(() =>
-      driveLimiter.run(() =>
+      driveLimiterInstance().run(() =>
         client.files.list({
           corpora: 'drive',
           driveId,
@@ -602,7 +654,7 @@ export async function getFileMetadata(fileId: string): Promise<drive_v3.Schema$F
   const client = await driveClient();
   try {
     const res = await withTransientRetry(() =>
-      driveLimiter.run(() =>
+      driveLimiterInstance().run(() =>
         client.files.get({ fileId, fields: fileFields(), supportsAllDrives: true }),
       ),
     );
@@ -632,7 +684,7 @@ export async function downloadFileBuffer(fileId: string): Promise<Buffer> {
   const abort = new AbortController();
   let timer: NodeJS.Timeout | null = null;
   try {
-    const res = await driveLimiter.run(() => {
+    const res = await driveLimiterInstance().run(() => {
       if (timer) clearTimeout(timer); // a rate-limit retry re-arms
       if (timeoutMs > 0) timer = setTimeout(() => abort.abort(), timeoutMs);
       return client.files.get(
@@ -794,7 +846,7 @@ export async function isInsideFolder(fileId: string, rootFolderId: string): Prom
     visited.add(current);
     let res;
     try {
-      res = await driveLimiter.run(() =>
+      res = await driveLimiterInstance().run(() =>
         client.files.get({
           fileId: current,
           fields: 'id,parents',
