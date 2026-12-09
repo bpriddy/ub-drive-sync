@@ -94,3 +94,29 @@ describe('NATIVE_MAX_CHARS', () => {
     expect(() => loadConfig()).toThrow(/NATIVE_MAX_CHARS/);
   });
 });
+
+describe('shared limits settings (D54)', () => {
+  afterEach(() => {
+    delete process.env['GEMINI_CONCURRENCY_INITIAL'];
+  });
+
+  it('default to today’s behaviour', () => {
+    const c = loadConfig();
+    expect(c.DRIVE_CALLS_PER_SEC).toBe(4);
+    expect(c.DRIVE_INFLIGHT_INITIAL).toBe(4);
+    expect(c.GEMINI_CONCURRENCY_INITIAL).toBe(32);
+    expect(c.GEMINI_CONCURRENCY_MIN).toBe(4);
+    expect(c.GEMINI_CONCURRENCY_MAX).toBe(128);
+    expect(c.ADAPT_SUCCESS_STEP).toBe(20);
+    expect(c.FILE_SLOTS).toBe(32);
+    expect(c.CPU_PARSE_SLOTS).toBeUndefined();
+    expect(c.DB_CONNECTION_LIMIT).toBe(20);
+    expect(c.PERSIST_TX_MAX_WAIT_MS).toBe(30_000);
+    expect(c.MAX_OPEN_SCOPES).toBe(16);
+  });
+
+  it('refuses an initial Gemini concurrency outside its range', () => {
+    process.env['GEMINI_CONCURRENCY_INITIAL'] = '200';
+    expect(() => loadConfig()).toThrow(/GEMINI_CONCURRENCY_INITIAL/);
+  });
+});

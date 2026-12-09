@@ -10,6 +10,8 @@
  * next to it, so freeing the slot at the end of the transfer would let the next
  * download start on top of a parse that is still holding the memory.
  *
+ * `use` also holds one of the shared cpuParse slots (src/limits).
+ *
  * `use` must not start another budgeted download (a heavy holder waiting on the
  * budget would deadlock itself).
  */
@@ -18,6 +20,8 @@ import { config } from '../config';
 import { logger } from '../logger';
 import { downloadFileBuffer } from './client';
 import { ByteBudget } from './download-budget';
+import { limits } from '../limits';
+import { currentPriority } from '../sched/context';
 
 let processBudget: ByteBudget | undefined;
 
@@ -74,7 +78,15 @@ export async function withDownloadedFile<T>(
     // detaches the buffer it is handed, so `buf` must not be read after that.
     const bytes = buf.byteLength;
     if (bytes >= budget.heavyBytes) logLargeFile(file.id, bytes, file.size);
-    return await use(buf);
+    // Parsing is CPU-bound: at most cpuParse files parse at once across every
+    // open day (D54). Taken inside the byte reservation, never the other way
+    // round, so no parse waits on the budget while holding a slot.
+    const releaseParse = await limits().cpuParse.acquire(1, currentPriority());
+    try {
+      return await use(buf);
+    } finally {
+      releaseParse();
+    }
   } finally {
     release();
   }

@@ -13,6 +13,10 @@ import { parseThinkingMap } from './ai/thinking';
 const timeoutMs = (fallback: string) =>
   z.string().default(fallback).transform(Number).pipe(z.number().int().min(0));
 
+/** A positive integer setting. */
+const count = (fallback: string) =>
+  z.string().default(fallback).transform(Number).pipe(z.number().int().safe().min(1));
+
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal']).default('info'),
@@ -201,6 +205,43 @@ const EnvSchema = z.object({
   /** Binary downloads (files.get alt=media), headers + body. */
   DRIVE_MEDIA_TIMEOUT_MS: timeoutMs('300000'),
 
+  // ── Shared limits (D54, ub-drive-sync#115; src/limits) ──────────────────
+  // One process runs many days at once, so every limit below is process-wide.
+  // The defaults keep today's one-day path from ever waiting on them; the
+  // scheduler trial raises the Drive ones.
+  /** Drive calls started per second (today's limiter: 4/s). */
+  DRIVE_CALLS_PER_SEC: count('4'),
+  /** Drive calls in flight at start, adapted up to the max on success. */
+  DRIVE_INFLIGHT_INITIAL: count('4'),
+  DRIVE_INFLIGHT_MAX: count('4'),
+  /**
+   * Gemini calls in flight: starts at INITIAL, +1 after ADAPT_SUCCESS_STEP
+   * successes in a row (up to MAX), halved on a 429 (down to MIN). 32 is well
+   * above today's 8 synth workers + 4 file workers, so they never wait.
+   */
+  GEMINI_CONCURRENCY_INITIAL: count('32'),
+  GEMINI_CONCURRENCY_MIN: count('4'),
+  GEMINI_CONCURRENCY_MAX: count('128'),
+  /** Consecutive successes before an adaptive limit grows by one. */
+  ADAPT_SUCCESS_STEP: count('20'),
+  /** File reads in flight across every open day. */
+  FILE_SLOTS: count('32'),
+  /** Downloaded files parsed at once. Unset: os.availableParallelism(). */
+  CPU_PARSE_SLOTS: z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined ? undefined : Number(v)))
+    .pipe(z.number().int().min(1).optional()),
+  /**
+   * Prisma pool size (prisma.ts reads the same variable) and the matching
+   * limits().db counter. Cloud SQL allows 50; drive-sync's share is ~20.
+   */
+  DB_CONNECTION_LIMIT: count('20'),
+  /** Longest a persist transaction waits for a pooled connection (Prisma maxWait). */
+  PERSIST_TX_MAX_WAIT_MS: count('30000'),
+  /** Scopes with a day open at once. */
+  MAX_OPEN_SCOPES: count('16'),
+
   // ── Notify URLs ──────────────────────────────────────────────────────────
   GUB_ADMIN_BASE_URL: z.string().url().default('http://localhost:5173'),
   GUB_REVIEW_BASE_URL: z.string().url().optional(),
@@ -245,6 +286,24 @@ export function loadConfig(): Config {
     throw new Error(
       `Environment configuration invalid:\n  DOWNLOAD_HEAVY_BYTES: must not exceed DOWNLOAD_INFLIGHT_BYTES (${heavy} > ${inflight})`,
     );
+  }
+  // An adaptive limit has to start inside its own range.
+  const d = parsed.data;
+  const ranges: Array<[string, number, number, number]> = [
+    [
+      'GEMINI_CONCURRENCY_INITIAL',
+      d.GEMINI_CONCURRENCY_MIN,
+      d.GEMINI_CONCURRENCY_INITIAL,
+      d.GEMINI_CONCURRENCY_MAX,
+    ],
+    ['DRIVE_INFLIGHT_INITIAL', 1, d.DRIVE_INFLIGHT_INITIAL, d.DRIVE_INFLIGHT_MAX],
+  ];
+  for (const [key, min, initial, max] of ranges) {
+    if (initial < min || initial > max) {
+      throw new Error(
+        `Environment configuration invalid:\n  ${key}: must be between ${min} and ${max} (got ${initial})`,
+      );
+    }
   }
   return parsed.data;
 }
