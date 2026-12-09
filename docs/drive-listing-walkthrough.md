@@ -11,7 +11,7 @@ Three drivers matter for #65. The v1 paths (`poll`, `run-full-sync`, `extract-id
 last for completeness; only the page size change touches them.
 
 ```
-forward-all ─► backfill-queue.processOne ─► runForward (src/forward/run.ts)
+forward-all ─► runScheduler ─► ForwardScopeSource ─► prepareForwardWindow (src/forward/run.ts)
   ├─ queryActivityWindow                       (Activity API, not files.list)
   ├─ resolveAccountStructure(trustCache=false) (src/backfill/structure-stage.ts)
   │    └─ gatherFolders(root)                  (src/drive/structure.ts)   ← EVERY busy run

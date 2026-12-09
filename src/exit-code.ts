@@ -10,10 +10,11 @@
  * re-queued and then completed within the same execution is a recovery and
  * exits 0 — its retries stay visible as WARN lines and in `recovered`.
  *
- * backfill-pending (D54) reports two: the scheduler's and the forward
- * drain's, summed. The scheduler mode (D54) reports the same counts: `failed` is the scopes
- * whose day ran out of retries; a scope handed back to pending on a stop or
- * a trial limit keeps its place and is not a failure (requeuedAtExit 0).
+ * Since D54 all three run the scheduler: `scheduler` and `backfill-pending`
+ * report its summary, `forward-all` reports it under `scheduler`. `failed` is
+ * the scopes out of retries (a backfill day, or a forward window); a scope
+ * handed back to pending on a stop or a trial limit keeps its place and is
+ * not a failure (requeuedAtExit 0).
  *
  * Config-free so the unit suite can import it (main.ts runs on import).
  */
@@ -22,16 +23,14 @@ export interface DrainCounts {
   requeuedAtExit: number;
 }
 
-/** The drains a mode's outcome reports: one, two (backfill-pending), or none. */
+/** The drains a mode's outcome reports: one, or none. */
 function drainsOf(mode: string, outcome: Record<string, unknown>): Array<Partial<DrainCounts>> {
   const parts =
-    mode === 'scheduler'
+    mode === 'scheduler' || mode === 'backfill-pending'
       ? [outcome]
-      : mode === 'backfill-pending'
-        ? [outcome['scheduler'], outcome['drain']]
-        : mode === 'forward-all'
-          ? [outcome['drain']]
-          : [];
+      : mode === 'forward-all'
+        ? [outcome['scheduler']]
+        : [];
   return parts.filter((p): p is Partial<DrainCounts> => !!p && typeof p === 'object');
 }
 

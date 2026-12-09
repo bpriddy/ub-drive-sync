@@ -36,6 +36,7 @@ vi.mock('../../drive/scope', () => ({
       driveFolderId: string | null;
       driveBootstrapCompletedAt: Date | null;
       driveForwardCursorAt: Date | null;
+      driveBackfillLine?: string;
     };
     return {
       accountId,
@@ -50,6 +51,7 @@ vi.mock('../../drive/scope', () => ({
               bootstrapCursor: null,
               bootstrapCompletedAt: a.driveBootstrapCompletedAt,
               forwardCursorAt: a.driveForwardCursorAt,
+              backfillLine: a.driveBackfillLine ?? null,
               structureClassification: null,
             },
           ]
@@ -187,10 +189,22 @@ describe('runForward cursor gate', () => {
     expect(cursorAdvanced()).toBe(false);
   });
 
-  it('stops fetching at the first transient metadata failure', async () => {
+  it('starts no new metadata fetch after the first transient failure', async () => {
+    // Six changed files, fetched two at a time: the first two fail together.
+    (config as { DRIVE_INFLIGHT_MAX?: number }).DRIVE_INFLIGHT_MAX = 2;
+    m.queryActivityWindow.mockResolvedValue(
+      ['f1', 'f2', 'f3', 'f4', 'f5', 'f6'].map((fileId) => ({
+        fileId,
+        fileTitle: fileId,
+        timestamp: '2026-10-19T09:00:00Z',
+        action: 'edit',
+        actorResource: null,
+      })),
+    );
     m.getFileMetadata.mockRejectedValue(new ApiError({ message: 'backend error', status: 503 }));
-    await expect(run()).rejects.toThrow(/1 transient metadata failure\(s\)/);
-    expect(m.getFileMetadata).toHaveBeenCalledTimes(1);
+    await expect(run()).rejects.toThrow(/2 transient metadata failure\(s\)/);
+    expect(m.getFileMetadata).toHaveBeenCalledTimes(2);
+    delete (config as { DRIVE_INFLIGHT_MAX?: number }).DRIVE_INFLIGHT_MAX;
   });
 
   it('drops a file whose metadata fails permanently and advances as before', async () => {
@@ -204,6 +218,35 @@ describe('runForward cursor gate', () => {
       expect.anything(),
     );
     expect(cursorAdvanced()).toBe(true);
+  });
+});
+
+describe('the first window (D53)', () => {
+  const windowStart = () => m.queryActivityWindow.mock.calls[0]![1] as string;
+
+  it('a drive with a backfill line and no forward cursor starts from its line', async () => {
+    m.findAccount.mockResolvedValue({
+      name: 'Account One',
+      driveFolderId: 'root-1',
+      driveBootstrapCompletedAt: new Date('2026-10-01T00:00:00Z'),
+      driveForwardCursorAt: null,
+      driveBackfillLine: '2026-09-15',
+    });
+    await run();
+    // The line's midnight, less the 2-minute overlap.
+    expect(windowStart()).toBe('2026-09-14T23:58:00.000Z');
+  });
+
+  it('a forward cursor wins over the line', async () => {
+    m.findAccount.mockResolvedValue({
+      name: 'Account One',
+      driveFolderId: 'root-1',
+      driveBootstrapCompletedAt: new Date('2026-10-01T00:00:00Z'),
+      driveForwardCursorAt: CURSOR,
+      driveBackfillLine: '2026-09-15',
+    });
+    await run();
+    expect(windowStart()).toBe('2026-10-18T23:58:00.000Z');
   });
 });
 

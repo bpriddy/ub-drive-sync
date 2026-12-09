@@ -1,7 +1,8 @@
 /**
  * The Drive name index (drive_file_snapshots) against a real Postgres, with
- * the REAL schema: the queue, runForward, processBatch and the snapshot
- * writer all run for real. Only the outside world is mocked — Activity,
+ * the REAL schema: the queue, the scheduler (a forward request runs as one
+ * day of its scope, D54), runForward, the scan core and the snapshot writer
+ * all run for real. Only the outside world is mocked — Activity,
  * People, Drive metadata and extraction, the model calls, reviewer mail.
  *
  * Why this exists: the first scan-core writer stamped the drive_sync_runs
@@ -86,7 +87,11 @@ vi.mock('../../drive/client', async (importActual) => ({
 vi.mock('../../backfill/structure-stage', () => ({
   resolveAccountStructure: m.resolveAccountStructure,
 }));
-vi.mock('../../drive/extract', () => ({ extractText: m.extractText }));
+// The real metadata-only skip check: the scheduler reads it for each file's profile.
+vi.mock('../../drive/extract', async (importActual) => ({
+  ...(await importActual<typeof import('../../drive/extract')>()),
+  extractText: m.extractText,
+}));
 vi.mock('../../drive/interpret', () => ({ interpretFile: m.interpretFile }));
 // The distillation call (stage 3) is the one model call a scan with
 // observations makes; it is a stub here.
@@ -101,7 +106,7 @@ vi.mock('../../drive/notify', () => ({ notifyReviewers: vi.fn(async () => ({})) 
 
 import { config } from '../../config';
 import { prisma } from '../../prisma';
-import { processBackfillQueue } from '../../drive/backfill-queue';
+import { runScheduler } from '../../sched/run-scheduler';
 import { reportSnapshotWriteFailure, writeSnapshot } from '../../drive/snapshot';
 import type { EntityAttribution } from '../../drive/structure';
 import { runForward } from '../run';
@@ -166,6 +171,18 @@ function activityFor(ids: string[]) {
     })),
   );
 }
+
+/**
+ * Drain the queue the way production does: the scheduler, until it idles. A
+ * failed window fails its request at once (no retry backoff to wait out).
+ */
+const drainQueue = () =>
+  runScheduler({
+    idleExitMs: 0,
+    claimEveryMs: 5,
+    source: { maxDayAttempts: 1 },
+    deps: { lock: async () => ({ release: async () => undefined }) },
+  });
 
 const newRun = (mode = 'forward') =>
   prisma.driveSyncRun.create({ data: { accountId: ACCOUNT_ID, mode, requestedBy: STAFF_ID } });
@@ -318,9 +335,9 @@ describe.skipIf(!PG_URL)('Drive name index against Postgres (real schema)', () =
   it('a queue-driven forward run writes one drive_file_snapshots row per scanned file', async () => {
     const run = await newRun();
 
-    const summary = await processBackfillQueue();
+    const summary = await drainQueue();
 
-    expect(summary).toMatchObject({ processed: 1, completed: 1, failed: 0, retriedLater: 0 });
+    expect(summary).toMatchObject({ daysMerged: 1, daysFailed: 0, failed: 0 });
     const done = await prisma.driveSyncRun.findUniqueOrThrow({ where: { id: run.id } });
     expect(done).toMatchObject({ status: 'completed', errorMessage: null, filesProcessed: 4 });
     expect((await cursor())!.getTime()).toBeGreaterThan(CURSOR.getTime());
@@ -366,57 +383,17 @@ describe.skipIf(!PG_URL)('Drive name index against Postgres (real schema)', () =
 
   it('appends on every run and never rewrites an earlier row', async () => {
     await newRun();
-    await processBackfillQueue();
+    await drainQueue();
     const first = await snapshots();
     expect(first).toHaveLength(4);
 
     await newRun();
-    await processBackfillQueue();
+    await drainQueue();
     const all = await snapshots();
 
     expect(all).toHaveLength(8);
     const byId = new Map(all.map((r) => [r.id, r]));
     for (const row of first) expect(byId.get(row.id)).toEqual(row);
-  });
-
-  it('a queue-driven bootstrap run stamps its run id on its snapshot rows too', async () => {
-    // Chunks of a bootstrap chain read their file list from the account row,
-    // so no Drive discovery is involved.
-    const day = '2026-09-01';
-    const files = WINDOW.map((id) => ({
-      id,
-      name: FILES[id]!.name,
-      mimeType: 'application/pdf',
-      parents: [FILES[id]!.parent],
-      path:
-        FILES[id]!.parent === CAMPAIGN_FOLDER
-          ? `Acme / Q3 Launch / ${FILES[id]!.name}`
-          : `Acme / ${FILES[id]!.name}`,
-      modifiedTime: `${day}T10:00:00.000Z`,
-      modifiedByEmail: 'editor@example.com',
-      createdTime: null,
-      size: 2048,
-      isFolder: false,
-    }));
-    await prisma.account.update({
-      where: { id: ACCOUNT_ID },
-      data: {
-        driveBootstrapCompletedAt: null,
-        driveBootstrapFiles: { files, activeDates: [{ date: day, files }] },
-      },
-    });
-    const run = await newRun('bootstrap');
-
-    const summary = await processBackfillQueue();
-
-    expect(summary).toMatchObject({ processed: 1, completed: 1, failed: 0, retriedLater: 0 });
-    const done = await prisma.driveSyncRun.findUniqueOrThrow({ where: { id: run.id } });
-    expect(done).toMatchObject({ status: 'completed', errorMessage: null });
-    const rows = await snapshots();
-    expect(rows.map((r) => r.fileId)).toEqual(['f-brief', 'f-broken', 'f-empty', 'f-locked']);
-    expect(rows.map((r) => r.syncRunId)).toEqual([null, null, null, null]);
-    expect(rows.map((r) => r.driveSyncRunId)).toEqual([run.id, run.id, run.id, run.id]);
-    expect(writeFailures()).toHaveLength(0);
   });
 
   describe('review proposals', () => {
@@ -451,7 +428,9 @@ describe.skipIf(!PG_URL)('Drive name index against Postgres (real schema)', () =
               confidence: 0.9,
             },
           ],
-          notes: [{ text: 'Launch moved to October', source_file_ids: ['f-brief'] }],
+          notes: [
+            { text: 'Launch moved to October', source_file_ids: ['f-brief'], confidence: 0.9 },
+          ],
           ambiguous: [],
         }),
         driver: 'mock',
@@ -459,7 +438,7 @@ describe.skipIf(!PG_URL)('Drive name index against Postgres (real schema)', () =
         prompt: '',
       });
       const run = await newRun();
-      await processBackfillQueue();
+      await drainQueue();
       const done = await prisma.driveSyncRun.findUniqueOrThrow({ where: { id: run.id } });
       expect(done).toMatchObject({ status: 'completed', errorMessage: null });
       return run;

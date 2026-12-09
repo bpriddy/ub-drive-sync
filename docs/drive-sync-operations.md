@@ -100,8 +100,10 @@ Activity-driven driver in `src/forward/run.ts` (design:
 
 - The Cloud Scheduler job `drive-poll-<env>` starts the Job in mode
   `forward-all`. That queues one `forward` run per bootstrap-completed
-  account and drains the queue in the same execution. The job kept its old
-  `drive-poll` name because renaming it would recreate it.
+  scope, then runs the scheduler (D54), which runs each window as one day
+  of its scope, many scopes at once; if another execution's scheduler is
+  running, that one picks the runs up. The job kept its old `drive-poll`
+  name because renaming it would recreate it.
 - Each run asks the Drive Activity API for everything under the account's
   Drive root in `(drive_forward_cursor_at, now]`, re-reading the last 2
   minutes (`OVERLAP_MS`) to absorb ingestion lag. It asks for 500

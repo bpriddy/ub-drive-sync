@@ -1,16 +1,15 @@
 /**
- * The drain's real SQL against a throwaway Postgres: the claim (FOR UPDATE
- * SKIP LOCKED, next_attempt_at <= NOW()) and the backoff-wait query (DB
- * clock, MIN over an empty set). Skipped unless H2_PG_URL points at a
- * disposable database with the gub-schemas schema pushed, e.g.
+ * The queue's real SQL against a throwaway Postgres: the scheduler's claim
+ * (FOR UPDATE SKIP LOCKED, next_attempt_at <= NOW(), one row per scope, both
+ * modes), the hand-back and the stale reclaim under the one-pending-per-scope
+ * index. Skipped unless H2_PG_URL points at a disposable database with the
+ * gub-schemas schema pushed, e.g.
  *
  *   docker run --rm -d --name h2-pg -p 55442:5432 -e POSTGRES_PASSWORD=password pgvector/pgvector:pg16
  *   DATABASE_URL=postgresql://postgres:password@localhost:55442/postgres npx prisma db push --skip-generate
  *   H2_PG_URL=postgresql://postgres:password@localhost:55442/postgres npx vitest run backfill-queue.pg
  *
  * Never point it at a shared database: it deletes every drive_sync_runs row.
- * Time is simulated: the injected sleep moves every next_attempt_at back by
- * the slept amount instead of waiting.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -19,18 +18,13 @@ const PG_URL = vi.hoisted(() => {
   if (url) process.env['DATABASE_URL'] = url;
   return url;
 });
-const m = vi.hoisted(() => ({ runForward: vi.fn() }));
-
 vi.mock('../../config', () => ({ config: {} }));
-vi.mock('../../forward/run', () => ({ runForward: m.runForward }));
-vi.mock('../../backfill', () => ({ runBackfill: vi.fn() }));
 
 import { prisma } from '../../prisma';
 import {
   claimPendingRequests,
   createDayRun,
   handBackScope,
-  processBackfillQueue,
   reclaimStaleClaims,
   resolveScopeFilter,
 } from '../backfill-queue';
@@ -39,28 +33,7 @@ const STAFF_ID = '00000000-0000-4000-a000-0000000000a1';
 const ACCOUNT_ID = '00000000-0000-4000-a000-0000000000b1';
 const ACCOUNT_2 = '00000000-0000-4000-a000-0000000000b2';
 
-const RESULT = {
-  scansProcessed: 1,
-  filesProcessed: 1,
-  durationMs: 1,
-  finalCursorYmd: '2026-10-20',
-  activeDaysFirst: null,
-  activeDaysLast: null,
-  activeDaysCount: 0,
-  structureOnlyMode: false,
-  bootstrapCompleted: true,
-};
-
-/** "Sleep" by moving the backoffs into the past — the DB clock keeps running. */
-async function shiftClock(ms: number): Promise<void> {
-  await prisma.$executeRaw`
-    UPDATE drive_sync_runs
-    SET next_attempt_at = next_attempt_at - (${ms}::int * interval '1 millisecond')
-    WHERE next_attempt_at IS NOT NULL
-  `;
-}
-
-describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
+describe.skipIf(!PG_URL)('the drive_sync_runs queue against Postgres', () => {
   beforeAll(async () => {
     await prisma.staff.upsert({
       where: { id: STAFF_ID },
@@ -86,7 +59,6 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
 
   beforeEach(async () => {
     await prisma.driveSyncRun.deleteMany({});
-    m.runForward.mockReset();
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -95,52 +67,6 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
   afterAll(async () => {
     vi.restoreAllMocks();
     await prisma.$disconnect();
-  });
-
-  it('retries a failed row in the same execution once its backoff ends', async () => {
-    const row = await prisma.driveSyncRun.create({
-      data: { accountId: ACCOUNT_ID, mode: 'forward', requestedBy: STAFF_ID },
-    });
-    m.runForward.mockRejectedValueOnce(new Error('transient boom')).mockResolvedValue(RESULT);
-
-    const summary = await processBackfillQueue({ sleep: shiftClock });
-
-    expect(summary).toMatchObject({ processed: 2, completed: 1, retriedLater: 1, recovered: 1 });
-    // 60 s backoff measured on the DB clock, + 2 s slack.
-    expect(summary.backoffWaitMs).toBeGreaterThan(61_000);
-    expect(summary.backoffWaitMs).toBeLessThanOrEqual(62_000);
-    const after = await prisma.driveSyncRun.findUniqueOrThrow({ where: { id: row.id } });
-    expect(after).toMatchObject({ status: 'completed', attempts: 2, errorMessage: null });
-  });
-
-  it('measures a far backoff correctly and does not wait past the budget', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    await prisma.driveSyncRun.create({
-      data: {
-        accountId: ACCOUNT_ID,
-        mode: 'forward',
-        requestedBy: STAFF_ID,
-        attempts: 1,
-        nextAttemptAt: new Date(Date.now() + 20 * 60_000),
-      },
-    });
-
-    const summary = await processBackfillQueue({ sleep: shiftClock });
-
-    expect(summary).toMatchObject({ processed: 0, backoffWaitMs: 0 });
-    expect(m.runForward).not.toHaveBeenCalled();
-    const line = warn.mock.calls
-      .map(([l]) => JSON.parse(String(l)) as { msg: string; nextDueInMs?: number })
-      .find((l) => l.msg === 'backfill-queue.backoff_wait_budget_exhausted');
-    expect(line?.nextDueInMs).toBeGreaterThan(20 * 60_000 - 5_000);
-    expect(line?.nextDueInMs).toBeLessThanOrEqual(20 * 60_000);
-  });
-
-  it('exits at once on an empty queue (MIN over no rows is NULL)', async () => {
-    const sleep = vi.fn(shiftClock);
-    const summary = await processBackfillQueue({ sleep });
-    expect(summary).toMatchObject({ processed: 0, backoffWaitMs: 0 });
-    expect(sleep).not.toHaveBeenCalled();
   });
 
   describe('the scheduler claim and one pending request per scope (D54)', () => {
@@ -167,12 +93,12 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
         },
       });
 
-    it('claims due rows oldest first, skipping running scopes, backoffs, day rows and forward', async () => {
+    it('claims due rows oldest first, skipping running scopes, backoffs, day rows and other modes', async () => {
       const a = await add(ACCOUNT_ID, 30);
       const b = await add(ACCOUNT_2, 10);
       await add(ACCOUNT_2, 50, { mode: 'forward' });
 
-      const claimed = await claimPendingRequests({ mode: 'bootstrap', limit: 10 });
+      const claimed = await claimPendingRequests({ modes: ['bootstrap'], limit: 10 });
       expect(claimed.map((c) => c.id)).toEqual([a.id, b.id]);
       expect(claimed[0]).toMatchObject({ attempts: 1, accountId: ACCOUNT_ID, officeId: null });
 
@@ -184,17 +110,17 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
         data: { status: 'completed' },
       });
       await add(ACCOUNT_2, 40, { nextAttemptAt: new Date(Date.now() + 60_000) });
-      expect(await claimPendingRequests({ mode: 'bootstrap', limit: 10 })).toEqual([]);
+      expect(await claimPendingRequests({ modes: ['bootstrap'], limit: 10 })).toEqual([]);
       await prisma.driveSyncRun.deleteMany({ where: { accountId: ACCOUNT_2 } });
       await add(ACCOUNT_2, 40, { day: new Date('2024-03-02T00:00:00Z') });
-      expect(await claimPendingRequests({ mode: 'bootstrap', limit: 10 })).toEqual([]);
+      expect(await claimPendingRequests({ modes: ['bootstrap'], limit: 10 })).toEqual([]);
     });
 
     it('honours the limit, the excluded ids and the scope filter', async () => {
       const a = await add(ACCOUNT_ID, 30);
       const b = await add(ACCOUNT_2, 20);
       expect(
-        (await claimPendingRequests({ mode: 'bootstrap', limit: 5, excludeIds: [a.id] })).map(
+        (await claimPendingRequests({ modes: ['bootstrap'], limit: 5, excludeIds: [a.id] })).map(
           (c) => c.id,
         ),
       ).toEqual([b.id]);
@@ -203,30 +129,42 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
       await add(ACCOUNT_2, 20);
       const filter = await resolveScopeFilter([ACCOUNT_ID]);
       expect(filter).toEqual({ accountIds: [ACCOUNT_ID], scopes: [] });
-      const claimed = await claimPendingRequests({ mode: 'bootstrap', limit: 5, filter });
+      const claimed = await claimPendingRequests({ modes: ['bootstrap'], limit: 5, filter });
       expect(claimed.map((r) => r.id)).toEqual([c.id]);
       expect(
         await claimPendingRequests({
-          mode: 'bootstrap',
+          modes: ['bootstrap'],
           limit: 5,
           filter: { accountIds: [], scopes: [{ accountId: ACCOUNT_ID, officeId: null }] },
         }),
       ).toEqual([]);
     });
 
-    it('the forward drain claims only forward requests, never a scope running in the scheduler', async () => {
-      await add(ACCOUNT_2, 30); // bootstrap: the scheduler's
-      await add(ACCOUNT_ID, 30, { status: 'running', lastHeartbeatAt: new Date() });
-      await add(ACCOUNT_ID, 20, { mode: 'forward' });
-      m.runForward.mockResolvedValue(RESULT);
-      const summary = await processBackfillQueue({ sleep: shiftClock });
-      expect(summary.processed).toBe(0);
-      expect(m.runForward).not.toHaveBeenCalled();
+    it("claims both modes, one per scope: a scope's forward and backfill never run at once", async () => {
+      const both = ['bootstrap', 'forward'];
+      const bf = await add(ACCOUNT_ID, 30);
+      const fw = await add(ACCOUNT_ID, 20, { mode: 'forward' });
+      const fw2 = await add(ACCOUNT_2, 10, { mode: 'forward' });
+
+      const claimed = await claimPendingRequests({ modes: both, limit: 10 });
+      expect(claimed.map((c) => [c.id, c.mode])).toEqual([
+        [bf.id, 'bootstrap'],
+        [fw2.id, 'forward'],
+      ]);
+      // The backfill runs: its scope's forward request waits for it.
+      expect(await claimPendingRequests({ modes: both, limit: 10 })).toEqual([]);
+      await prisma.driveSyncRun.update({ where: { id: bf.id }, data: { status: 'completed' } });
+      expect((await claimPendingRequests({ modes: both, limit: 10 })).map((c) => c.id)).toEqual([
+        fw.id,
+      ]);
+      // And the forward window running holds the scope against a new backfill request.
+      await add(ACCOUNT_ID, 1);
+      expect(await claimPendingRequests({ modes: both, limit: 10 })).toEqual([]);
     });
 
     it('a hand-back keeps the place and leaves one pending row, even when the scope was queued again', async () => {
       const ours = await add(ACCOUNT_ID, 60);
-      const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+      const [req] = await claimPendingRequests({ modes: ['bootstrap'], limit: 1 });
       const day = await createDayRun(req!, '2024-03-02');
       expect(await handBackScope(req!, { why: 'released', openDayRunIds: [day] })).toBe(true);
       const pending = await prisma.driveSyncRun.findMany({ where: { status: 'pending' } });
@@ -236,7 +174,7 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
       );
 
       // Claimed again; meanwhile someone clicks Backfill for the scope.
-      const [again] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+      const [again] = await claimPendingRequests({ modes: ['bootstrap'], limit: 1 });
       const click = await add(ACCOUNT_ID, 1);
       await handBackScope(again!, { why: 'released' });
       const after = await prisma.driveSyncRun.findMany({ where: { status: 'pending' } });

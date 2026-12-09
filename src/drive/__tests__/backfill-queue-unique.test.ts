@@ -2,8 +2,7 @@
  * One pending request per scope is a unique index (gcp-universal-backend#368:
  * `drive_sync_runs_one_pending_per_scope`). Every path that creates a pending
  * row or flips one back to pending treats the violation as "already queued":
- * the hand-back, the stale reclaim, the forward drain's retry and
- * forward-all's enqueue. The DB is an in-memory stand-in that enforces the
+ * the hand-back, the stale reclaim and forward-all's enqueue. The DB is an in-memory stand-in that enforces the
  * index (and rolls a transaction back when it trips); the real index is
  * exercised in backfill-queue.pg.test.ts.
  */
@@ -26,7 +25,6 @@ interface Row {
 }
 
 const db = vi.hoisted(() => ({ rows: [] as Row[], nextId: 0, claims: [] as string[] }));
-const m = vi.hoisted(() => ({ runForward: vi.fn() }));
 
 vi.mock('../../prisma', () => {
   const scopeKey = (r: { accountId: unknown; officeId?: unknown; mode?: unknown }) =>
@@ -126,7 +124,7 @@ vi.mock('../../prisma', () => {
       try {
         return await fn({
           ...client,
-          // claimNext: the next queued id, if any.
+          // A claim: the next queued id, if any.
           $queryRaw: async () => {
             const id = db.claims.shift();
             return id ? [{ id }] : [];
@@ -141,12 +139,10 @@ vi.mock('../../prisma', () => {
   return { prisma: client };
 });
 vi.mock('../../config', () => ({ config: {} }));
-vi.mock('../../forward/run', () => ({ runForward: m.runForward }));
 
 import {
   enqueueForwardRuns,
   handBackScope,
-  processBackfillQueue,
   reclaimStaleClaims,
   type ClaimedRequest,
 } from '../backfill-queue';
@@ -177,7 +173,6 @@ beforeEach(() => {
   db.rows = [];
   db.nextId = 0;
   db.claims = [];
-  m.runForward.mockReset();
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -216,21 +211,6 @@ describe('one pending request per scope', () => {
     expect(db.rows.find((r) => r.id === 'stale-day')!.status).toBe('failed');
   });
 
-  it('a forward retry whose scope is queued again is failed, not crashed', async () => {
-    addRow({ id: 'r1', mode: 'forward' });
-    db.claims.push('r1');
-    m.runForward.mockImplementation(async () => {
-      addRow({ id: 'click', mode: 'forward', requestedAt: new Date('2026-12-05') });
-      throw new Error('transient boom');
-    });
-
-    const summary = await processBackfillQueue({ sleep: async () => undefined });
-
-    expect(summary).toMatchObject({ processed: 1, retriedLater: 1 });
-    expect(pending().map((r) => r.id)).toEqual(['click']);
-    expect(db.rows.find((r) => r.id === 'r1')!.status).toBe('failed');
-  });
-
   it("forward-all's enqueue counts a scope queued meanwhile as in flight", async () => {
     // The check sees nothing in flight; another writer queues it before the create.
     const scopes = [
@@ -257,5 +237,28 @@ describe('one pending request per scope', () => {
         .sort(),
     ).toEqual(['acc-1:forward', 'acc-2:forward']);
     prisma.driveSyncRun.findFirst = realFindFirst as never;
+  });
+
+  it("forward-all's enqueue is idempotent: run twice, each scope has one pending forward row", async () => {
+    const scopes = [
+      { accountId: 'acc-1', officeId: null },
+      { accountId: 'acc-1', officeId: 'office-1' },
+      { accountId: 'acc-2', officeId: null },
+    ];
+    // acc-2 is mid-window: its running forward row counts as queued too.
+    addRow({ id: 'running', accountId: 'acc-2', mode: 'forward', status: 'running' });
+    // A pending backfill request of a scope doesn't stand in for its forward one.
+    addRow({ id: 'backfill', accountId: 'acc-1', mode: 'bootstrap' });
+
+    expect(await enqueueForwardRuns(scopes)).toEqual({ enqueued: 2, skippedInFlight: 1 });
+    expect(await enqueueForwardRuns(scopes)).toEqual({ enqueued: 0, skippedInFlight: 3 });
+
+    expect(
+      pending()
+        .filter((r) => r.mode === 'forward')
+        .map((r) => `${r.accountId}:${r.officeId ?? 'global'}`)
+        .sort(),
+    ).toEqual(['acc-1:global', 'acc-1:office-1']);
+    expect(db.rows.filter((r) => r.mode === 'forward')).toHaveLength(3);
   });
 });
