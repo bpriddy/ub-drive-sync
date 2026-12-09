@@ -148,7 +148,7 @@ describe('argv: what the job can ask casting-run for', () => {
   it('the paid pass is built from a plan and parses with the real parsers', () => {
     const c = config(T3_ENV);
     const plan = parseCastingArgs(t3PlanArgv(c, A1, `/mnt/l/${A1}/2026-11-24`), NOW);
-    expect(plan).toMatchObject({ stages: ['t3'], apply: false, applyT3: false });
+    expect(plan).toMatchObject({ stages: ['t3'], apply: false, applyT3: false, readText: true });
     const paid = parseCastingArgs(
       t3ApplyArgv(c, A1, `/mnt/l/${A1}/2026-11-24`, { cells: 4, maxUsd: 5 }),
       NOW,
