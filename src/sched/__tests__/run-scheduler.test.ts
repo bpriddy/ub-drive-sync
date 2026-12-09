@@ -123,7 +123,13 @@ function sourceDeps(accountId: string): Partial<ScopeSourceDeps> {
         merge: async () => {
           w.events.push(`merge-start ${accountId} ${day.date} @${runId}`);
           await sleep(w.mergeMs);
-          return { synthesized: [], candidates: [], stage3Failures: 0, snapshotWriteFailures: 0 };
+          return {
+            synthesized: [],
+            candidates: [],
+            stage3Failures: 0,
+            cutOffEntities: [],
+            snapshotWriteFailures: 0,
+          };
         },
       };
       return {

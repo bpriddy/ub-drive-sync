@@ -241,6 +241,7 @@ beforeEach(() => {
       const o = w.outcomes[Math.min(merges++, w.outcomes.length - 1)]!;
       return {
         stage3Failures: o.stage3Failures,
+        cutOffEntities: [],
         transientFileErrors: 0,
         snapshotWriteFailures: 0,
         filesUnchanged: 0,

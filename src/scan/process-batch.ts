@@ -59,7 +59,7 @@ import { log, fmtBytes, fmtMs } from './output';
 import { timed } from './timing';
 import { withDbConnection } from '../limits';
 import { runWithConcurrency } from './util';
-import { isTransientFailure } from './failure-class';
+import { isCutOffAnswer, isTransientFailure } from './failure-class';
 import {
   isForeignCampaignTag,
   routeCampaignObs,
@@ -367,6 +367,8 @@ export async function openDayBatch(
   let campaignObsDiscarded = 0;
   /** Stage-3 synthesis/apply/propose failures — see BatchOutcome.stage3Failures. */
   let stage3Failures = 0;
+  /** Entities whose distill or synthesis was cut off — see BatchOutcome.cutOffEntities. */
+  const cutOffEntities: string[] = [];
   /** drive_file_snapshots rows that failed to write — see BatchOutcome.snapshotWriteFailures. */
   let snapshotWriteFailures = 0;
   /** Obs about a DIFFERENT campaign found inside a campaign zone — misfiled content, dropped. */
@@ -1773,14 +1775,22 @@ export async function openDayBatch(
             }
           } catch (err) {
             distillFailed = true;
-            stage3Failures++;
             wlog(`      distill failed: ${summarizeError(err)}`);
+            if (isCutOffAnswer(err)) {
+              // Every re-run would be cut off the same way: flag, don't hold the day.
+              cutOffEntities.push(`${target.entityType}:${target.entityName}`);
+              wlog(
+                '      ✗ NOT proposed or applied — answer cut off at the output limit; the day goes on and is flagged for a re-run',
+              );
+            } else {
+              stage3Failures++;
+              wlog(
+                '      ✗ NOT proposed or applied — distill failed; counted as a stage-3 failure so the batch re-runs',
+              );
+            }
           }
 
         if (distillFailed) {
-          wlog(
-            '      ✗ NOT proposed or applied — distill failed; counted as a stage-3 failure so the batch re-runs',
-          );
           for (const line of lineBuffer) log(line);
           return {
             entityType: target.entityType,
@@ -1930,7 +1940,10 @@ export async function openDayBatch(
           // with "(synthesis failed…)", and since the cursor still advances,
           // the day would never re-run to restore it.
           synthFailed = true;
-          stage3Failures++;
+          // A cut-off answer repeats on every re-run: flag the day and go on
+          // (the prior status_markdown stays), rather than failing it.
+          if (isCutOffAnswer(err)) cutOffEntities.push(`${target.entityType}:${target.entityName}`);
+          else stage3Failures++;
           synthesizedMarkdown = `(synthesis failed: ${summarizeError(err)})`;
         }
         const synthesisMs = Date.now() - synthStart;
@@ -2073,6 +2086,7 @@ export async function openDayBatch(
       synthesized,
       candidates: synthesized.flatMap((r) => r.candidates),
       stage3Failures,
+      cutOffEntities,
       ideaStats: ideaCtx?.stats ?? null,
       snapshotWriteFailures,
       filesUnchanged,

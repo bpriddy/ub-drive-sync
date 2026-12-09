@@ -114,7 +114,11 @@ function meta(id: string) {
   };
 }
 
-const outcome = (snapshotWriteFailures: number) => ({ stage3Failures: 0, snapshotWriteFailures });
+const outcome = (snapshotWriteFailures: number) => ({
+  stage3Failures: 0,
+  cutOffEntities: [],
+  snapshotWriteFailures,
+});
 
 const run = () => runForward({ accountId: 'acc-1', syncRunId: 'run-1' });
 const cursorAdvanced = () =>

@@ -37,6 +37,8 @@ const m = vi.hoisted(() => ({
   persistDriveCursor: vi.fn(),
   /** The outcome each merge returns, by day. */
   stage3Failures: new Map<string, number>(),
+  /** The entities each merge reports cut off, by day. */
+  cutOff: new Map<string, string[]>(),
   reads: [] as string[],
   merges: [] as string[],
 }));
@@ -215,6 +217,8 @@ interface RunRow {
   day: string | null;
   status: 'running' | 'completed' | 'failed' | 'pending';
   merged: boolean;
+  /** completeDayRun's flag (a cut-off day), when given. */
+  flag?: string | null;
 }
 let runs: Map<string, RunRow>;
 /** completeDayRun calls to fail before one succeeds. */
@@ -246,11 +250,13 @@ function deps(): Partial<ScopeSourceDeps> {
       runs.get(id)!.merged = true;
       return `[merged] ${day} rows=${rowIds.join(',')}`;
     },
-    completeDayRun: async (id) => {
+    completeDayRun: async (id, r) => {
       if (failCompletes > 0) {
         failCompletes--;
         throw new Error('db blip');
       }
+      const row = runs.get(id);
+      if (row?.status === 'running') row.flag = r.flag ?? null;
       return runningOnly(id, 'completed');
     },
     noteDayRetry: async () => undefined,
@@ -285,6 +291,7 @@ beforeEach(() => {
   m.reads = [];
   m.merges = [];
   m.stage3Failures = new Map();
+  m.cutOff = new Map();
   runs = new Map([['req-1', { id: 'req-1', day: null, status: 'running', merged: false }]]);
   failCompletes = 0;
   mergedBefore = new Map();
@@ -302,6 +309,7 @@ beforeEach(() => {
         synthesized: [],
         candidates: [],
         stage3Failures: m.stage3Failures.get(opts.editedAt) ?? 0,
+        cutOffEntities: m.cutOff.get(opts.editedAt) ?? [],
         snapshotWriteFailures: 0,
       };
     },
@@ -338,6 +346,27 @@ describe('BackfillScopeSource', () => {
     expect(status('req-1')).toBe('completed');
     expect(src.end).toBe('done');
     expect(src.liveRunIds).toEqual([]);
+  });
+
+  it('a day with cut-off answers commits, flagged on its row, and the scope goes on', async () => {
+    queueDay('2024-03-02', ['a']);
+    queueDay('2024-03-05', ['b']);
+    m.cutOff.set('2024-03-02', ['account:Starbucks']);
+    const src = new BackfillScopeSource(REQ, { deps: deps() });
+
+    const first = await runDay(src);
+    const second = await runDay(src);
+
+    expect(dayRows().map((r) => [r.day, r.status, r.flag])).toEqual([
+      [
+        '2024-03-02',
+        'completed',
+        expect.stringMatching(/^cut off: account:Starbucks — not updated/),
+      ],
+      ['2024-03-05', 'completed', null],
+    ]);
+    expect([first?.date, second?.date]).toEqual(['2024-03-02', '2024-03-05']);
+    expect(db.rows).toEqual([]);
   });
 
   it('holds its request running between two days (review 1)', async () => {
