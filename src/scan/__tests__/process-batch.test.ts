@@ -18,6 +18,7 @@ const m = vi.hoisted(() => ({
   restrictedFindUnique: vi.fn(),
   restrictedCreate: vi.fn(),
   restrictedUpdate: vi.fn(),
+  campaignFindMany: vi.fn(),
   logLines: [] as string[],
 }));
 
@@ -34,7 +35,7 @@ vi.mock('../../prisma', () => ({
       create: m.restrictedCreate,
       update: m.restrictedUpdate,
     },
-    campaign: { findMany: vi.fn(async () => []) },
+    campaign: { findMany: m.campaignFindMany },
     campaignPiece: { findMany: vi.fn(async () => []) },
   },
 }));
@@ -67,6 +68,7 @@ vi.mock('../output', () => ({
 
 import { processBatch, type ProcessBatchOptions } from '../process-batch';
 import type { EntityCtx } from '../batch-types';
+import type { EntityAttribution } from '../../drive/structure';
 import type { TraversedFile } from '../../drive/types';
 
 const ACCOUNT_STATE = {} as EntityCtx['accountState'];
@@ -140,6 +142,7 @@ beforeEach(() => {
     driver: 'stub',
   });
   m.loadPendingNoteTexts.mockResolvedValue([]);
+  m.campaignFindMany.mockResolvedValue([]);
   m.runDistillation.mockResolvedValue({ field_changes: [], notes: [], driver: 'stub' });
   m.llmComplete.mockResolvedValue({ text: '', driver: 'stub', model: 'gemini-test' });
 });
@@ -206,6 +209,159 @@ describe('processBatch — restricted-worklist write failures', () => {
     const outcome = await processBatch([file('f1')], opts('propose'));
     expect(outcome.filesErrored).toBe(1);
     expect(outcome.transientFileErrors).toBe(0);
+  });
+});
+
+describe('processBatch — asset-folder evidence never creates a campaign', () => {
+  // "Spring" is a NEW campaign candidate (no row); "Q3 Launch" exists.
+  const SPRING: EntityAttribution = {
+    ownerType: 'campaign',
+    campaignFolderId: 'folder-spring',
+    campaignName: 'Spring',
+    matchedCampaignId: null,
+    campaignStatus: 'new',
+    pieceId: null,
+    pieceName: null,
+    pieceFolderId: null,
+  };
+  const Q3: EntityAttribution = {
+    ...SPRING,
+    campaignFolderId: 'folder-q3',
+    campaignName: 'Q3 Launch',
+    matchedCampaignId: 'camp-q3',
+    campaignStatus: 'existing',
+  };
+  const ACCOUNT: EntityAttribution = {
+    ...SPRING,
+    ownerType: 'account',
+    campaignFolderId: null,
+    campaignName: null,
+    campaignStatus: null,
+  };
+  // Parent folder → zone. Two Spring folders so a test can hold a binaries-
+  // only folder and a document folder of the same candidate.
+  const zones: Record<string, EntityAttribution> = {
+    'folder-spring': SPRING,
+    'folder-spring-art': SPRING,
+    'folder-q3': Q3,
+  };
+
+  function binary(name: string, mimeType: string, parent: string): TraversedFile {
+    return {
+      ...file(name),
+      name,
+      mimeType,
+      parents: [parent],
+      path: `Account One / ${parent} / ${name}`,
+    };
+  }
+  function doc(id: string, parent: string): TraversedFile {
+    return { ...file(id), parents: [parent], path: `Account One / ${parent} / ${id}.gdoc` };
+  }
+
+  function zonedOpts(): ProcessBatchOptions {
+    return { ...opts('apply'), attributor: (parent) => zones[parent ?? ''] ?? ACCOUNT };
+  }
+
+  type PersistedTarget = { entityName: string; entityStatus: string; observations: unknown[] };
+  /** persistTarget's targets, by entity name. */
+  function persisted(): Map<string, PersistedTarget> {
+    return new Map(
+      m.persistTarget.mock.calls.map(([a]) => {
+        const t = (a as { target: PersistedTarget }).target;
+        return [t.entityName, t] as const;
+      }),
+    );
+  }
+
+  const ASSET_OBS = { text: 'The brand imagery lives here.', reasoning: 'names', confidence: 0.9 };
+  const NO_CAMPAIGN = '    ◌ Spring: asset-folder evidence only — no campaign created';
+
+  beforeEach(() => {
+    m.extractText.mockImplementation(async (f: TraversedFile) =>
+      f.mimeType === 'application/vnd.google-apps.document'
+        ? { kind: 'ok', text: 'body', extractor: 'gdoc', contentHash: 'h' }
+        : { kind: 'skip', reason: 'unsupported_mime', detail: f.mimeType },
+    );
+    m.interpretFile.mockResolvedValue({
+      account: [],
+      campaign: [{ text: 'Spring launches in May.', reasoning: 'stated', confidence: 0.9 }],
+      deckType: 'other',
+      driver: 'stub',
+    });
+    m.interpretAssetFolder.mockResolvedValue({ observations: [ASSET_OBS], driver: 'stub' });
+  });
+
+  it('a font-only folder in a campaign zone feeds the account, not a campaign', async () => {
+    const outcome = await processBatch(
+      [
+        binary('Brand-Bold.otf', 'font/otf', 'folder-spring'),
+        binary('Brand-Regular.woff', 'application/octet-stream', 'folder-spring'),
+      ],
+      zonedOpts(),
+    );
+    const targets = persisted();
+    expect([...targets.keys()]).toEqual(['Account One']);
+    expect(targets.get('Account One')!.observations).toEqual([
+      { observation: ASSET_OBS, sourceFileId: 'Brand-Bold.otf' },
+    ]);
+    expect(outcome.campaignBuckets).toEqual([]);
+  });
+
+  it('a non-font binaries-only folder alone creates no new campaign', async () => {
+    const outcome = await processBatch(
+      [binary('hero.png', 'image/png', 'folder-spring')],
+      zonedOpts(),
+    );
+    expect(m.interpretAssetFolder).toHaveBeenCalledTimes(1);
+    expect(m.persistTarget).not.toHaveBeenCalled();
+    expect(outcome.campaignBuckets).toEqual([]);
+    expect(outcome.synthesized).toEqual([]);
+    expect(m.logLines).toContain(NO_CAMPAIGN);
+  });
+
+  it('a mixed fonts-and-images folder keeps campaign routing, so creates nothing alone', async () => {
+    await processBatch(
+      [
+        binary('Brand-Bold.otf', 'font/otf', 'folder-spring'),
+        binary('hero.png', 'image/png', 'folder-spring'),
+      ],
+      zonedOpts(),
+    );
+    expect(m.persistTarget).not.toHaveBeenCalled();
+    expect(m.logLines).toContain(NO_CAMPAIGN);
+  });
+
+  it('with one interpreted document the candidate is created, asset observations included', async () => {
+    await processBatch(
+      [binary('hero.png', 'image/png', 'folder-spring-art'), doc('brief', 'folder-spring')],
+      zonedOpts(),
+    );
+    const spring = persisted().get('Spring');
+    expect(spring?.entityStatus).toBe('new');
+    expect(spring!.observations).toEqual([
+      expect.objectContaining({ sourceFileId: 'brief' }),
+      { observation: ASSET_OBS, sourceFileId: 'hero.png', origin: 'asset_folder' },
+    ]);
+    expect(m.logLines.some((l) => l.includes('no campaign created'))).toBe(false);
+  });
+
+  it('an existing campaign still receives asset observations', async () => {
+    await processBatch([binary('hero.png', 'image/png', 'folder-q3')], zonedOpts());
+    const q3 = persisted().get('Q3 Launch');
+    expect(q3?.entityStatus).toBe('existing');
+    expect(q3!.observations).toEqual([
+      { observation: ASSET_OBS, sourceFileId: 'hero.png', origin: 'asset_folder' },
+    ]);
+  });
+
+  it('a candidate whose folder already has a campaign row still receives them', async () => {
+    m.campaignFindMany.mockImplementation(async (args: { where: { driveFolderId?: unknown } }) =>
+      args.where.driveFolderId ? [{ driveFolderId: 'folder-spring' }] : [],
+    );
+    await processBatch([binary('hero.png', 'image/png', 'folder-spring')], zonedOpts());
+    expect(persisted().get('Spring')?.observations).toHaveLength(1);
+    expect(m.logLines).not.toContain(NO_CAMPAIGN);
   });
 });
 

@@ -13,6 +13,7 @@ import {
 } from '../drive/snapshot';
 import { logger } from '../logger';
 import { interpretAssetFolder } from '../drive/asset-folder';
+import { isFontFile } from '../drive/font-file';
 import {
   interpretFile,
   type AccountObservation,
@@ -77,6 +78,7 @@ import type {
   CampaignNameDirectory,
   EntitySynthesisResult,
   EntityCtx,
+  SyntheticObservationOrigin,
 } from './batch-types';
 
 /** Everything the scan core needs beyond the batch itself. Built by a
@@ -173,6 +175,18 @@ export interface DayBatch {
    */
   merge(): Promise<BatchOutcome>;
 }
+
+/** Account-zone attribution: where a font-only folder's observations go. */
+const ACCOUNT_ATTRIBUTION: EntityAttribution = {
+  ownerType: 'account',
+  campaignFolderId: null,
+  campaignName: null,
+  matchedCampaignId: null,
+  campaignStatus: null,
+  pieceId: null,
+  pieceName: null,
+  pieceFolderId: null,
+};
 
 export async function processBatch(
   batch: TraversedFile[],
@@ -375,7 +389,14 @@ export async function openDayBatch(
   };
   const binaryOnlyFolders = new Map<
     string,
-    { folderPath: string; fileNames: string[]; firstFileId: string; attribution: EntityAttribution }
+    {
+      folderPath: string;
+      fileNames: string[];
+      firstFileId: string;
+      attribution: EntityAttribution;
+      /** Every skipped file is a font — the folder is the brand's type. */
+      allFonts: boolean;
+    }
   >();
   const foldersWithText = new Set<string>();
 
@@ -384,11 +405,14 @@ export async function openDayBatch(
    * campaign zone → that campaign's bucket (legacy bucket on campaign
    * scans), account zone → the account bucket. Used by the asset-folder
    * pass and restricted-file sightings — deterministic routing, no tags.
+   * `origin` marks the observation as synthetic, so stage 3 never creates a
+   * NEW campaign from it alone.
    */
   function pushRoutedObs(
     obs: { text: string; reasoning: string; confidence: number },
     sourceFileId: string,
     attribution: EntityAttribution,
+    origin: SyntheticObservationOrigin,
   ): void {
     if (attribution.ownerType !== 'campaign') {
       accountBucket.push({ observation: obs, sourceFileId });
@@ -415,7 +439,7 @@ export async function openDayBatch(
       };
       campaignBuckets.set(bucketKey, bucket);
     }
-    bucket.observations.push({ observation: obs, sourceFileId });
+    bucket.observations.push({ observation: obs, sourceFileId, origin });
     bucket.fileIds.add(sourceFileId);
   }
 
@@ -651,12 +675,14 @@ export async function openDayBatch(
         const rec = binaryOnlyFolders.get(folderKey);
         if (rec) {
           rec.fileNames.push(file.name);
+          rec.allFonts &&= isFontFile(file);
         } else {
           binaryOnlyFolders.set(folderKey, {
             folderPath: parentPathOf(file),
             fileNames: [file.name],
             firstFileId: file.id,
             attribution,
+            allFonts: isFontFile(file),
           });
         }
       }
@@ -740,6 +766,7 @@ export async function openDayBatch(
               },
               file.id,
               attribution,
+              'restricted',
             );
           }
         } catch (err) {
@@ -1084,7 +1111,10 @@ export async function openDayBatch(
     // (Fonts, Logos, Brand Assets…) and emits the location fact + any asset
     // facts the names establish; non-collections return empty. Routing is
     // deterministic from the folder's attribution — campaign zone to the
-    // campaign's bucket, account zone to the account bucket.
+    // campaign's bucket, account zone to the account bucket — except a
+    // folder of nothing but fonts: a font is not a campaign, so its
+    // observations go to the account wherever the folder sits (the brand's
+    // type is an account fact).
     //
     // The calls are independent (each sees only its own folder), so they run
     // in parallel (D54); their results are applied in folder order, so the
@@ -1129,11 +1159,51 @@ export async function openDayBatch(
       log(
         `    ◈ ${bf.folderPath}  (${bf.fileNames.length} binaries) → ${res.observations.length} asset obs  [${res.driver}]`,
       );
+      const routeTo = bf.allFonts ? ACCOUNT_ATTRIBUTION : bf.attribution;
       for (const obs of res.observations) {
-        pushRoutedObs(obs, bf.firstFileId, bf.attribution);
+        pushRoutedObs(obs, bf.firstFileId, routeTo, 'asset_folder');
         assetFolderObs++;
       }
     });
+
+    // ── Creation gate: names and metadata never create a campaign ─────────
+    // A NEW campaign is created only from a bucket that holds at least one
+    // observation from a file whose content was extracted and interpreted.
+    // Asset-folder (and restricted-sighting) observations still attach to a
+    // campaign that exists, but alone they create nothing: the candidate is
+    // not synthesized and its observations are dropped, not rerouted (owner
+    // ruling, 2026-12-09 — six campaigns were once born from font folders).
+    // "New" is checked against the DB as well: a cached structure map can
+    // still call a folder a candidate after an earlier day created its row,
+    // and persist then attaches to that row like an existing campaign.
+    const evidenceFree = [...campaignBuckets].filter(
+      ([, b]) => b.campaignStatus === 'new' && b.observations.every((o) => o.origin !== undefined),
+    );
+    if (evidenceFree.length > 0) {
+      const folderIds = evidenceFree
+        .map(([, b]) => b.campaignFolderId)
+        .filter((id): id is string => id !== null);
+      const rowFolders = new Set(
+        folderIds.length > 0
+          ? (
+              await prisma.campaign.findMany({
+                where: { driveFolderId: { in: folderIds } },
+                select: { driveFolderId: true },
+              })
+            ).map((r) => r.driveFolderId)
+          : [],
+      );
+      for (const [key, b] of evidenceFree) {
+        if (b.campaignFolderId !== null && rowFolders.has(b.campaignFolderId)) continue;
+        campaignBuckets.delete(key);
+        const assetOnly = b.observations.every((o) => o.origin === 'asset_folder');
+        log(
+          assetOnly
+            ? `    ◌ ${b.campaignName}: asset-folder evidence only — no campaign created`
+            : `    ◌ ${b.campaignName}: no interpreted-file evidence (asset-folder / restricted-file only) — no campaign created`,
+        );
+      }
+    }
 
     // Materialize campaign-bucket list for the outcome + summary printing.
     const campaignBucketsList: CampaignBucket[] = Array.from(campaignBuckets.values()).sort(
