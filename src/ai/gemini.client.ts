@@ -29,6 +29,8 @@ import { jitteredDelayMs } from '../backoff';
 import { isRetryableLlmError, LlmTimeoutError, LlmTruncatedError } from './retryable';
 import { raiseFetchTimeouts, requiredFetchTimeoutMs } from './fetch-timeouts';
 import { recordLlmUsage } from './usage-tally';
+import { limits } from '../limits';
+import { currentPriority } from '../sched/context';
 import { thinkingLevelFor } from './thinking';
 import type { LlmCompletionRequest, LlmCompletionResult, LlmDriver, LlmUsage } from './ai.types';
 
@@ -51,6 +53,16 @@ const BASE_BACKOFF_MS = 1000; // nominal 1s → 3s (3^attempt), jittered ×[0.5,
 
 /** Longest error text carried on the WARN line — enough for status + reason. */
 const WARN_ERR_MAX_CHARS = 300;
+
+/**
+ * A quota rejection: HTTP 429, or RESOURCE_EXHAUSTED in the error text (the
+ * gRPC status name the server puts in the body). It halves the shared Gemini
+ * concurrency (D54); the retry itself is unchanged.
+ */
+function isRateLimited(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status === 429;
+  return err instanceof Error && err.message.includes('RESOURCE_EXHAUSTED');
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -108,7 +120,11 @@ export class GeminiLlmDriver implements LlmDriver {
         ? thinkingLevelFor(req.tag, config.GEMINI_THINKING_BY_TAG ?? {})
         : undefined);
     let lastErr: unknown;
+    const { gemini, geminiAimd } = limits();
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      // One unit of the shared Gemini concurrency per attempt, released when
+      // the attempt ends (before any backoff sleep). A merge is served first.
+      const releaseGate = await gemini.acquire(1, currentPriority());
       const attemptStartedAt = Date.now();
       try {
         const res = await this.client.models.generateContent({
@@ -140,6 +156,9 @@ export class GeminiLlmDriver implements LlmDriver {
               cachedContentTokens: u.cachedContentTokenCount ?? null,
             }
           : undefined;
+        // The call got through, so it counts toward growing the limit even
+        // if its answer is cut off below.
+        geminiAimd.onSuccess();
         // Every attempt is billed, so every attempt counts toward the
         // run's per-tag totals (printed in the run summary).
         recordLlmUsage(req.tag, usage, finishReason);
@@ -224,6 +243,8 @@ export class GeminiLlmDriver implements LlmDriver {
             ? new LlmTimeoutError(timeoutMs, { cause: caught })
             : caught;
         lastErr = err;
+        releaseGate();
+        if (isRateLimited(err)) geminiAimd.onRateLimited();
         const retryable = isRetryableLlmError(err);
         const maxAttempts =
           err instanceof LlmTruncatedError ? MAX_TRUNCATED_ATTEMPTS : MAX_ATTEMPTS;
@@ -257,6 +278,8 @@ export class GeminiLlmDriver implements LlmDriver {
         );
         if (backoffMs === null) break;
         await this.sleep(backoffMs);
+      } finally {
+        releaseGate();
       }
     }
     throw lastErr;
