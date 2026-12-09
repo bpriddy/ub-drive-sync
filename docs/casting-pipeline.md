@@ -136,19 +136,41 @@ only). On a local run the person holding the credentials is the switch.
 
 ## 5. Where it runs
 
-Local (cloud-sql-proxy and ADC) for every run including the paid one. The Cloud Run Job form is BUILT
-(`src/casting/maintain/job-main.ts`, section 7) but NOT deployed, scheduled or enabled: nothing in
-`.github/workflows/deploy.yml`, terraform or Cloud Scheduler references it.
+The Cloud Run Job `gub-drive-sync-casting-<env>` (`src/casting/maintain/job-main.ts`, section 7) runs daily
+from Cloud Scheduler (UB terraform `casting_job_schedule.tf`), after the Drive forward run. Its env, volume
+and secrets live on the job itself; the deploy step in `.github/workflows/deploy.yml` only rolls the image.
+A local run (cloud-sql-proxy and ADC) is still how a large backlog is paid for: one account's share of the
+job's daily budget never covers it.
 
-- Observed in `.github/workflows/deploy.yml` (the live job was not read): the dev FLAGS set `GCP_PROJECT_ID`
-  but no `GEMINI_*` variable and no Gemini secret, so as written a deployed client would be the mock. That
-  is why the model preflight exists.
-- The paid stage in Cloud Run needs a Vertex role on that SA, `GEMINI_USE_ENTERPRISE=true` and a persistent
-  ledger (GCS volume or GCS-backed). The ledger holds names and short quotes from client documents: where it
-  lives is a data-handling decision.
+The paid stage in the job:
+
+- Ledgers: the private bucket `<project>-casting-t3-ledgers-<env>` (UB terraform `casting_t3_ledgers.tf`),
+  mounted as a Cloud Storage volume at `/ledgers`; `CASTING_T3_LEDGER_DIR=/ledgers`. The layout is the local
+  one, `<base>/<account>/<day>`, so ledgers paid locally are copied in as they are and count as paid (lock
+  files are not copied). The ledgers hold names and short quotes from client documents: the bucket is
+  private and only the job's runtime SA is granted on it.
+- Model: `GEMINI_USE_ENTERPRISE=true`, `GEMINI_LOCATION=global`, `GCP_PROJECT_ID`; the runtime SA holds
+  `roles/aiplatform.user`. The job passes no `--model` or `--thinking`, so the arm is the default
+  (`gemini-3.5-flash`, LOW), the same extractor version as the local runs: a cell paid locally is not paid
+  again.
+- Drive: the bot's OAuth client (`GUB_BOT_OAUTH_CLIENT_ID`, `GUB_BOT_OAUTH_CLIENT_SECRET`, the same secrets as
+  the drive-sync job).
 - Records: D3 needs none for the stages (writes go through `casting_t1/t2/t3/fusion` sync_runs); the purge
-  adds the source `casting_purge` and needs a D3 line. D12: pattern A, same image, no record. D14 needs the
-  flag entry (owner, cutover plan) before the job is enabled.
+  adds the source `casting_purge` and needs a D3 line. D12: pattern A, same image, no record.
+
+### The paid-stage flag (D14)
+
+- Flag: `CASTING_T3_ENABLED` with `CASTING_T3_DAILY_MAX_USD` on the casting job. Both are needed; either
+  unset means no model call. There is no `log` step: with the flag off the job already plans T3 (the
+  PROPOSAL, counts only) without paying.
+- Owner: the casting track (UB #250).
+- Budget: $5 a day, split evenly across `CASTING_JOB_ACCOUNT_IDS`. An account whose delta does not fit its
+  share is skipped that day, never partly paid.
+- Watch: the `casting_t3` sync_runs (`ok_cells`, `rows_inserted`) and the job's `casting-job` log lines; the
+  spend against Vertex billing for the project.
+- Cutover: the flag stays on while the job is the casting refresh. It is deleted, with the paid branch of
+  `job-main.ts`, if T3 moves to another runner or is retired; it is turned off (unset) at once if a day's
+  Vertex spend for the job passes the budget.
 
 ## 6. Tests (unit only: fake stages, temp dirs; no DB, no model, no Drive, no network)
 
