@@ -116,7 +116,13 @@ function meta(id: string) {
 }
 
 function cleanOutcome(over: Record<string, number> = {}) {
-  return { stage3Failures: 0, transientFileErrors: 0, filesErrored: 0, ...over };
+  return {
+    stage3Failures: 0,
+    cutOffEntities: [],
+    transientFileErrors: 0,
+    filesErrored: 0,
+    ...over,
+  };
 }
 
 const run = () => runForward({ accountId: 'acc-1', syncRunId: 'run-1' });

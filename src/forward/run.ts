@@ -42,6 +42,7 @@ import { gateCutoff } from '../scan/content-gate';
 import { isTransientFailure } from '../scan/failure-class';
 import { runWithConcurrency } from '../scan/util';
 import { log, rule, fmtMs, getLogCapture, setLogCapture } from '../scan/output';
+import { cutOffFlag } from '../scan/failure-class';
 import { resetPhaseTimer, printPhaseSummary, timed } from '../scan/timing';
 import { queryActivityWindow, foldEvents, ymdUtc } from './activity';
 import { resolveActors } from './people';
@@ -433,6 +434,11 @@ export async function commitForwardWindow(
           : []),
       ];
       throw new Error(`${causes.join(' + ')} — cursor NOT advanced; retry re-runs this window`);
+    }
+    // Cut-off answers don't hold the window (a retry is cut off the same
+    // way); the entities keep their prior write-up until #133 lands.
+    if (outcome.cutOffEntities.length > 0) {
+      log(`  ⚑ window flagged: ${cutOffFlag(outcome.cutOffEntities)}`);
     }
     // A snapshot row that failed to write leaves its file stale in the Drive
     // name index. The retry re-runs the identical window and writes its rows

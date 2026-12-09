@@ -74,6 +74,7 @@ const FILE = {
 
 const outcome = (snapshotWriteFailures: number) => ({
   stage3Failures: 0,
+  cutOffEntities: [],
   snapshotWriteFailures,
   synthesized: [],
 });

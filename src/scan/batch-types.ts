@@ -217,6 +217,14 @@ export interface BatchOutcome {
    * proposed nor applied, so the re-run lands it exactly once.
    */
   stage3Failures: number;
+  /**
+   * Entities (`type:name`) whose distill or synthesis answer was cut off at
+   * the model's output limit. Not stage-3 failures: a re-run is cut off the
+   * same way, so the day commits without their update (the prior write-up
+   * stays) and its run row is flagged for a re-run once synthesis no longer
+   * hits the limit (ub-drive-sync#133).
+   */
+  cutOffEntities: string[];
   /** Ideas tier: deck-gated extraction stats (null when account folder unknown). */
   ideaStats: IdeaScanStats | null;
   /**

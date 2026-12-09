@@ -29,6 +29,7 @@
  *   - a failed open (the DB, the structure) is retried the same way;
  *   - out of retries, the rows fail and the scope stops; others carry on.
  */
+import { cutOffFlag } from '../scan/failure-class';
 import type { Args } from './args';
 import {
   checkDayGates,
@@ -142,6 +143,8 @@ interface OwedDrain {
   openedAt: number;
   /** The marker on its row (day-runs.ts): kept first on its later log writes. */
   marker: string;
+  /** Why the completed row still needs a re-run (cutOffFlag), or null. */
+  flag: string | null;
 }
 
 export class BackfillScopeSource implements ScopeSource {
@@ -394,7 +397,8 @@ export class BackfillScopeSource implements ScopeSource {
       // since (a drive linked later) open as a normal day after.
       opened.plan.queuedRowIds = takeover.rowIds;
       log(`  ↻ ${opened.date} was merged by an earlier run: draining it only`);
-      this.owed = { opened, openedAt, marker: takeover.marker };
+      // A taken-over day only drains: the merge that knew of any cut-off is gone.
+      this.owed = { opened, openedAt, marker: takeover.marker, flag: null };
       return this.drainOnlyHandle(this.owed);
     }
     return this.handle(opened, collector.slots, openedAt);
@@ -501,7 +505,9 @@ export class BackfillScopeSource implements ScopeSource {
           // Drain failures get their own retries: the merge's are spent.
           this.current!.attempts = 0;
           const rowIds = [...opened.plan.queuedRowIds];
-          this.owed = { opened, openedAt, marker: mergedMarker(date, rowIds) };
+          const flag = cutOffFlag(outcome.cutOffEntities);
+          if (flag) log(`  ⚑ Day ${date} flagged: ${flag}`);
+          this.owed = { opened, openedAt, marker: mergedMarker(date, rowIds), flag };
           await deps.markDayMerged(runId, date, rowIds);
           await this.drain(this.owed);
         }).finally(() => this.inFlight--);
@@ -531,7 +537,7 @@ export class BackfillScopeSource implements ScopeSource {
 
   /** Drain the merged day and complete its row; the day then counts as merged. */
   private async drain(owed: OwedDrain): Promise<void> {
-    const { opened, openedAt } = owed;
+    const { opened, openedAt, flag } = owed;
     const runId = this.current!.runId;
     const captureLog = this.captureLog;
     const deps = this.deps;
@@ -543,6 +549,7 @@ export class BackfillScopeSource implements ScopeSource {
         day: r.day,
         filesProcessed: r.filesProcessed,
         captureLog,
+        flag,
       });
     };
     await deps.drainCommittedDay(this.args(), opened.sc, opened.plan, completeRun);
@@ -559,7 +566,7 @@ export class BackfillScopeSource implements ScopeSource {
    */
   private async completeRow(
     runId: string,
-    r: { day: string; filesProcessed: number; captureLog: string[] },
+    r: { day: string; filesProcessed: number; captureLog: string[]; flag: string | null },
   ): Promise<void> {
     for (let attempt = 1; attempt <= COMPLETE_TRIES; attempt++) {
       try {

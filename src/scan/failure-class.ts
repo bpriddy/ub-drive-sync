@@ -28,3 +28,29 @@ export function isTransientFailure(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   return typeof code === 'string' && TRANSIENT_PRISMA_CODES.has(code);
 }
+
+/**
+ * True when the model's answer was cut off at the output limit (after the
+ * driver's own retries), looking through wrapped causes. A re-run of the
+ * same day hits the same limit, so callers keep going without that entity's
+ * update and flag the day instead of failing it (ub-drive-sync#133 is the fix).
+ */
+export function isCutOffAnswer(err: unknown): boolean {
+  for (let e: unknown = err, depth = 0; e && depth < 5; depth++) {
+    if (e instanceof LlmTruncatedError) return true;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/** The flag prefix on a completed day whose merge left entities out (see completeDayRun). */
+export const CUT_OFF_FLAG = 'cut off:';
+
+/**
+ * The flag for a day whose distill or synthesis answers were cut off at the
+ * output limit, naming the entities; null when none were.
+ */
+export function cutOffFlag(cutOffEntities: readonly string[]): string | null {
+  if (cutOffEntities.length === 0) return null;
+  return `${CUT_OFF_FLAG} ${cutOffEntities.join(', ')} — not updated; re-run this day once synthesis fits the output limit (#133)`;
+}

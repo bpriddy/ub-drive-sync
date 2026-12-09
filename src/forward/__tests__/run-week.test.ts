@@ -174,6 +174,7 @@ beforeEach(() => {
   }));
   m.processBatch.mockResolvedValue({
     stage3Failures: 0,
+    cutOffEntities: [],
     transientFileErrors: 0,
     snapshotWriteFailures: 0,
     filesErrored: 0,

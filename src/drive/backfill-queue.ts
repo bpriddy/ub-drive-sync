@@ -519,10 +519,12 @@ export {
 /**
  * A row done: completed with its day and files and the tail of its log. Only
  * a row still running: returns false when it is not (handed back meanwhile).
+ * `flag`: why a completed day still needs a re-run (cutOffFlag), kept in
+ * error_message; a completed row with an error_message is flagged.
  */
 export async function completeDayRun(
   id: string,
-  r: { day: string | null; filesProcessed: number; captureLog: string[] },
+  r: { day: string | null; filesProcessed: number; captureLog: string[]; flag?: string | null },
 ): Promise<boolean> {
   const res = await prisma.driveSyncRun.updateMany({
     where: { id, status: 'running' },
@@ -536,7 +538,7 @@ export async function completeDayRun(
       ...(r.day || r.filesProcessed > 0 ? { filesProcessed: r.filesProcessed } : {}),
       ...(r.captureLog.length > 0 ? { logSummary: tailLogSummary(r.captureLog) } : {}),
       nextAttemptAt: null,
-      errorMessage: null,
+      errorMessage: r.flag ?? null,
     },
   });
   return res.count > 0;

@@ -68,6 +68,7 @@ vi.mock('../output', () => ({
 
 import { processBatch, type ProcessBatchOptions } from '../process-batch';
 import type { EntityCtx } from '../batch-types';
+import { LlmTruncatedError } from '../../ai/retryable';
 import type { EntityAttribution } from '../../drive/structure';
 import type { TraversedFile } from '../../drive/types';
 
@@ -168,6 +169,34 @@ describe('processBatch — a failed distill is a stage-3 failure', () => {
     const outcome = await processBatch([file('f1')], opts('propose'));
     expect(outcome.stage3Failures).toBe(0);
     expect(m.proposeTarget).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('processBatch — a cut-off answer flags the entity instead of failing the day', () => {
+  const cutOff = () => new LlmTruncatedError({ thoughtsTokens: 62_915, outputTokens: 2_617 });
+
+  it('distill cut off: not a stage-3 failure; listed, and nothing applied for the target', async () => {
+    m.runDistillation.mockRejectedValue(cutOff());
+    const outcome = await processBatch([file('f1')], opts('apply'));
+    expect(outcome.stage3Failures).toBe(0);
+    expect(outcome.cutOffEntities).toHaveLength(1);
+    expect(outcome.cutOffEntities[0]).toMatch(/^account:/);
+    expect(m.persistTarget).not.toHaveBeenCalled();
+  });
+
+  it('synthesis cut off: not a stage-3 failure; the prior write-up is kept', async () => {
+    m.llmComplete.mockRejectedValue(new Error('synthesis call failed', { cause: cutOff() }));
+    const outcome = await processBatch([file('f1')], opts('apply'));
+    expect(outcome.stage3Failures).toBe(0);
+    expect(outcome.cutOffEntities).toHaveLength(1);
+    expect(m.persistTarget).not.toHaveBeenCalled();
+  });
+
+  it('any other synthesis failure is still a stage-3 failure', async () => {
+    m.llmComplete.mockRejectedValue(new Error('overloaded'));
+    const outcome = await processBatch([file('f1')], opts('apply'));
+    expect(outcome.stage3Failures).toBe(1);
+    expect(outcome.cutOffEntities).toEqual([]);
   });
 });
 

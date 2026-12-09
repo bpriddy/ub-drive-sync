@@ -126,6 +126,7 @@ describe('runForward run summary', () => {
   it('prints it once when the run succeeds', async () => {
     m.processBatch.mockResolvedValue({
       stage3Failures: 0,
+      cutOffEntities: [],
       transientFileErrors: 0,
       snapshotWriteFailures: 0,
       filesErrored: 0,
@@ -137,6 +138,7 @@ describe('runForward run summary', () => {
   it('prints it once when the run fails and the cursor is held', async () => {
     m.processBatch.mockResolvedValue({
       stage3Failures: 1,
+      cutOffEntities: [],
       transientFileErrors: 0,
       snapshotWriteFailures: 0,
       filesErrored: 0,
