@@ -45,6 +45,45 @@ describe.skipIf(!PG_URL)('the scheduler lock against Postgres', () => {
     await third!.release();
   });
 
+  it('a dropped lock session is noticed: retaken when free, lost when another scheduler took it', async () => {
+    const { PrismaClient } = await import('@prisma/client');
+    const admin = new PrismaClient({ datasources: { db: { url: PG_URL! } } });
+    const kill = (pid: number) => admin.$queryRawUnsafe(`SELECT pg_terminate_backend(${pid})`);
+    const holderPid = async () => {
+      const rows = await admin.$queryRawUnsafe<Array<{ pid: number }>>(
+        `SELECT l.pid FROM pg_locks l WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+           AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtext('ub-drive-sync.scheduler')::bigint`,
+      );
+      return rows[0]?.pid ?? null;
+    };
+    try {
+      const lines: string[] = [];
+      const first = await tryAcquireSchedulerLock('all', PG_URL, {
+        watchMs: 50,
+        log: (l) => lines.push(l),
+      });
+      // The session dies; the client reconnects on its own, holding nothing. The lock is free: retaken.
+      await kill((await holderPid())!);
+      await vi.waitFor(() => expect(lines.some((l) => l.includes('taken again'))).toBe(true), {
+        timeout: 5_000,
+      });
+      expect(lines.some((l) => l.includes('session changed'))).toBe(true);
+      expect(first!.lost.aborted).toBe(false);
+      expect(await holderPid()).not.toBeNull();
+
+      // It dies again, and another scheduler takes the lock first: this one is lost.
+      await kill((await holderPid())!);
+      const second = await tryAcquireSchedulerLock('all', PG_URL, { watchMs: 60_000 });
+      expect(second).not.toBeNull();
+      await vi.waitFor(() => expect(first!.lost.aborted).toBe(true), { timeout: 5_000 });
+      expect(lines.some((l) => l.includes('LOST'))).toBe(true);
+      await first!.release();
+      await second!.release();
+    } finally {
+      await admin.$disconnect();
+    }
+  });
+
   it('reports which kind of scheduler holds it, and null when free', async () => {
     expect(await schedulerLockHolder(PG_URL)).toBeNull();
     const trial = await tryAcquireSchedulerLock('filtered', PG_URL);

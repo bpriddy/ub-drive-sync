@@ -188,7 +188,7 @@ function deps(claims: ClaimedRequest[][], over: Partial<RunSchedulerDeps> = {}) 
     },
     limits,
     emit: (line) => lines.push(line),
-    lock: async () => ({ release: async () => undefined }),
+    lock: async () => ({ release: async () => undefined, lost: new AbortController().signal }),
     lockHolder: async () => 'all',
     ...over,
   };
@@ -338,6 +338,34 @@ describe('runScheduler', () => {
     expect(w.queues.get('acc-a')!.map((q) => q.date)).toEqual(['2024-01-02']);
   });
 
+  it('a lost lock stops the run like a stop: the merging day finishes, the scope goes back', async () => {
+    w.queues.set('acc-a', [
+      { date: '2024-01-01', files: 2 },
+      { date: '2024-01-02', files: 2 },
+    ]);
+    w.mergeMs = 60;
+    const lost = new AbortController();
+    const released = vi.fn(async () => undefined);
+    const { d, lines } = deps([[req('req-a', 'acc-a', 5)]], {
+      lock: async () => ({ release: released, lost: lost.signal }),
+    });
+    const done = runScheduler({
+      idleExitMs: 1_000,
+      claimEveryMs: 2,
+      stopGraceMs: 1_000,
+      deps: { ...d, sleep },
+    });
+    await vi.waitFor(() => expect(w.events.some((e) => e.startsWith('merge-start'))).toBe(true));
+    lost.abort();
+    const summary = await done;
+    expect(summary).toMatchObject({ lockLost: true, released: 1, leftRunning: 0 });
+    expect(w.rows.get('acc-a-2024-01-01')).toBe('completed');
+    expect(w.rows.get('req-a')).toBe('pending');
+    expect(w.queues.get('acc-a')!.map((q) => q.date)).toEqual(['2024-01-02']);
+    expect(released).toHaveBeenCalledTimes(1);
+    void lines;
+  });
+
   it('a merge that outlives the stop grace keeps its request running, never handed back under it', async () => {
     w.queues.set('acc-a', [{ date: '2024-01-01', files: 1 }]);
     w.mergeMs = 150;
@@ -366,6 +394,7 @@ describe('runScheduler', () => {
       if (held) return null;
       held = true;
       return {
+        lost: new AbortController().signal,
         release: async () => {
           held = false;
         },
@@ -388,7 +417,7 @@ describe('runScheduler', () => {
     const lock = vi.fn(async (kind: string) => {
       kinds.push(kind);
       if (trialHolds-- > 0) return null;
-      return { release: async () => undefined };
+      return { release: async () => undefined, lost: new AbortController().signal };
     });
     const waits: number[] = [];
     const full = deps([[req('req-b', 'acc-b', 5)]], {
@@ -413,7 +442,10 @@ describe('runScheduler', () => {
   it('a filtered trial skips when any scheduler holds the lock, without asking which', async () => {
     const lockHolder = vi.fn(async () => 'filtered' as const);
     const trial = deps([[req('req-b', 'acc-b', 5)]], {
-      lock: async (kind) => (kind === 'filtered' ? null : { release: async () => undefined }),
+      lock: async (kind) =>
+        kind === 'filtered'
+          ? null
+          : { release: async () => undefined, lost: new AbortController().signal },
       lockHolder,
       resolveFilter: vi.fn(async () => ({ accountIds: [], scopes: [] })),
     });

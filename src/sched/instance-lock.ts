@@ -19,13 +19,25 @@
  * connection would hand the lock to whichever query ran on it). The lock is
  * released by pg_advisory_unlock and by closing that connection, and
  * Postgres drops it if the process dies.
+ *
+ * The holder also checks that it still has the lock (watchLock). On
+ * 2026-12-09 three schedulers ran at once: each lost its lock within half an
+ * hour, unnoticed. If the client replaces a dropped connection behind our
+ * back, the new session holds nothing and every query still succeeds. So
+ * every WATCH_MS the lock's own session is asked whether it holds the lock.
+ * If not, the lock is taken again when it's free. When another scheduler has
+ * it, or the session can't be asked twice running, `lost` aborts and the
+ * scheduler stops (run-scheduler.ts).
  */
 import { PrismaClient } from '@prisma/client';
 
 /** The lock's name; Postgres hashes it to the advisory key. */
 export const SCHEDULER_LOCK_NAME = 'ub-drive-sync.scheduler';
 
-const KEEP_ALIVE_MS = 60_000;
+/** How often the holder checks its lock; also keeps the session from idling out. */
+const WATCH_MS = 15_000;
+/** Checks that may fail in a row (the session unreachable) before the lock counts as lost. */
+const MAX_WATCH_FAILURES = 2;
 
 /** Which scopes the scheduler claims: every one, or a trial's filtered few. */
 export type SchedulerKind = 'all' | 'filtered';
@@ -37,6 +49,15 @@ const APPLICATION_NAME: Record<SchedulerKind, string> = {
 
 export interface SchedulerLock {
   release(): Promise<void>;
+  /** Aborts when the lock is lost and can't be taken back: the scheduler must stop. */
+  readonly lost: AbortSignal;
+}
+
+export interface LockWatchOptions {
+  /** How often the lock is checked (default WATCH_MS). */
+  watchMs?: number;
+  /** Where the watch reports a changed session, a retake or a loss. */
+  log?: (line: string) => void;
 }
 
 /**
@@ -65,35 +86,35 @@ export function singleConnectionUrl(raw: string, applicationName?: string): stri
 export async function tryAcquireSchedulerLock(
   kind: SchedulerKind,
   databaseUrl: string | undefined = process.env.DATABASE_URL,
+  watch: LockWatchOptions = {},
 ): Promise<SchedulerLock | null> {
   if (!databaseUrl) throw new Error('DATABASE_URL is required for the scheduler lock');
   const client = new PrismaClient({
     datasources: { db: { url: singleConnectionUrl(databaseUrl, APPLICATION_NAME[kind]) } },
   });
+  let pid: number;
   try {
-    const rows = await client.$queryRaw<Array<{ locked: boolean }>>`
-      SELECT pg_try_advisory_lock(hashtext(${SCHEDULER_LOCK_NAME})) AS locked
+    const rows = await client.$queryRaw<Array<{ locked: boolean; pid: number }>>`
+      SELECT pg_try_advisory_lock(hashtext(${SCHEDULER_LOCK_NAME})) AS locked, pg_backend_pid() AS pid
     `;
     if (!rows[0]?.locked) {
       await client.$disconnect();
       return null;
     }
+    pid = rows[0].pid;
   } catch (err) {
     await client.$disconnect().catch(() => undefined);
     throw err;
   }
-  // Keep the session busy enough that no idle timeout closes it (and drops
-  // the lock) during a long run.
-  const keepAlive = setInterval(() => {
-    client.$queryRaw`SELECT 1`.catch(() => undefined);
-  }, KEEP_ALIVE_MS);
-  keepAlive.unref();
+  const lost = new AbortController();
+  const stopWatch = watchLock(client, pid, lost, watch);
   let released = false;
   return {
+    lost: lost.signal,
     release: async () => {
       if (released) return;
       released = true;
-      clearInterval(keepAlive);
+      stopWatch();
       try {
         await client.$queryRaw`SELECT pg_advisory_unlock(hashtext(${SCHEDULER_LOCK_NAME}))`;
       } finally {
@@ -102,6 +123,68 @@ export async function tryAcquireSchedulerLock(
       }
     },
   };
+}
+
+/**
+ * Check the lock every `watchMs` on its own session: still held, retaken
+ * when free, or `lost` aborted. Returns the stop for release().
+ */
+function watchLock(
+  client: PrismaClient,
+  startPid: number,
+  lost: AbortController,
+  o: LockWatchOptions,
+): () => void {
+  const log = o.log ?? ((line: string) => console.log(line));
+  let pid = startPid;
+  let failures = 0;
+  let checking = false;
+  const check = async (): Promise<void> => {
+    if (checking || lost.signal.aborted) return;
+    checking = true;
+    try {
+      const rows = await client.$queryRaw<Array<{ pid: number; held: boolean }>>`
+        SELECT pg_backend_pid() AS pid, EXISTS (
+          SELECT 1 FROM pg_locks l
+          WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+            AND l.pid = pg_backend_pid()
+            AND ((l.classid::bigint << 32) | l.objid::bigint) = hashtext(${SCHEDULER_LOCK_NAME})::bigint
+        ) AS held
+      `;
+      failures = 0;
+      const now = rows[0]!;
+      if (now.pid !== pid) {
+        log(
+          `[sched.lock] the lock's session changed (pid ${pid} → ${now.pid}): the connection was replaced`,
+        );
+        pid = now.pid;
+      }
+      if (now.held) return;
+      const retake = await client.$queryRaw<Array<{ locked: boolean }>>`
+        SELECT pg_try_advisory_lock(hashtext(${SCHEDULER_LOCK_NAME})) AS locked
+      `;
+      if (retake[0]?.locked) {
+        log('[sched.lock] the lock was not held by this session; it was free and is taken again');
+        return;
+      }
+      log('[sched.lock] LOST: another scheduler holds the lock; stopping');
+      lost.abort();
+    } catch (err) {
+      failures++;
+      log(
+        `[sched.lock] check ${failures}/${MAX_WATCH_FAILURES} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      if (failures >= MAX_WATCH_FAILURES) {
+        log('[sched.lock] LOST: the lock session cannot be reached; stopping');
+        lost.abort();
+      }
+    } finally {
+      checking = false;
+    }
+  };
+  const timer = setInterval(() => void check(), o.watchMs ?? WATCH_MS);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 /**

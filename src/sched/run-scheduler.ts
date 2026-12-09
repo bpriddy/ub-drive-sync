@@ -124,7 +124,7 @@ const DEFAULT_DEPS: RunSchedulerDeps = {
   now: Date.now,
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   emit: (line) => log(line),
-  lock: (kind) => tryAcquireSchedulerLock(kind),
+  lock: (kind) => tryAcquireSchedulerLock(kind, undefined, { log }),
   lockHolder: () => schedulerLockHolder(),
 };
 
@@ -182,6 +182,8 @@ export interface SchedulerRunSummary {
   trialStopped: number;
   /** Scopes left running at a stop (a task outlived the grace): the stale reclaim hands them back. */
   leftRunning: number;
+  /** The run stopped because its lock was lost (instance-lock.ts). */
+  lockLost?: boolean;
   durationMs: number;
   peakRssMiB: number;
 }
@@ -239,13 +241,30 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
       released: 0,
       trialStopped: 0,
       leftRunning: 0,
+      lockLost: false,
       durationMs: d.now() - startedAt,
       peakRssMiB: 0,
     };
   }
+  // A lost lock stops the run like SIGTERM does: no new work, scopes handed back.
+  const stop = new AbortController();
+  const onStop = (): void => stop.abort();
+  const onLost = (): void => {
+    lockLost = true;
+    log('[sched] the scheduler lock was lost; stopping and handing scopes back');
+    stop.abort();
+  };
+  let lockLost = false;
+  o.signal?.addEventListener('abort', onStop);
+  if (o.signal?.aborted) stop.abort();
+  instance.lost.addEventListener('abort', onLost);
+  if (instance.lost.aborted) onLost();
   try {
-    return await runLocked(o, d, startedAt);
+    const summary = await runLocked({ ...o, signal: stop.signal }, d, startedAt);
+    return { ...summary, lockLost };
   } finally {
+    o.signal?.removeEventListener('abort', onStop);
+    instance.lost.removeEventListener('abort', onLost);
     await instance.release().catch((err: unknown) =>
       console.error(
         JSON.stringify({
