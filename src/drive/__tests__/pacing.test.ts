@@ -47,6 +47,18 @@ describe('StartRatePacer', () => {
     await all;
     expect(maxInFlight).toBe(3);
   });
+
+  it('peeks at the next start without reserving it', async () => {
+    const pacer = new StartRatePacer(4);
+    expect(pacer.delayUntilNextMs()).toBe(0);
+    await pacer.acquire();
+    expect(pacer.delayUntilNextMs()).toBe(250);
+    expect(pacer.delayUntilNextMs()).toBe(250);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(pacer.delayUntilNextMs()).toBe(150);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(pacer.delayUntilNextMs()).toBe(0);
+  });
 });
 
 describe('pacedCall', () => {

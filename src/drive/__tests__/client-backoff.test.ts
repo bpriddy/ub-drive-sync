@@ -39,7 +39,7 @@ afterEach(() => {
 
 describe('DriveRateLimiter back-off', () => {
   it('backs off on a 429 that carries no reason', async () => {
-    const limiter = new DriveRateLimiter(1000);
+    const limiter = new DriveRateLimiter({ callsPerSec: 1000, maxInFlight: 4 });
     const fn = vi.fn().mockRejectedValueOnce({ code: 429 }).mockResolvedValue('ok');
     const p = limiter.run(fn);
     await vi.advanceTimersByTimeAsync(5000);
@@ -49,7 +49,7 @@ describe('DriveRateLimiter back-off', () => {
 
   it('jitters the delay (×[0.5, 1.5) on the nominal 2 s first step)', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
-    const limiter = new DriveRateLimiter(1000);
+    const limiter = new DriveRateLimiter({ callsPerSec: 1000, maxInFlight: 4 });
     const fn = vi
       .fn()
       .mockRejectedValueOnce({ code: 403, errors: [{ reason: 'userRateLimitExceeded' }] })
@@ -62,7 +62,7 @@ describe('DriveRateLimiter back-off', () => {
   });
 
   it('does not retry a permission 403', async () => {
-    const limiter = new DriveRateLimiter(1000);
+    const limiter = new DriveRateLimiter({ callsPerSec: 1000, maxInFlight: 4 });
     const fn = vi.fn().mockRejectedValue({ code: 403, errors: [{ reason: 'forbidden' }] });
     await expect(limiter.run(fn)).rejects.toMatchObject({ code: 403 });
     expect(fn).toHaveBeenCalledTimes(1);
