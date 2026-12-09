@@ -128,7 +128,9 @@ function file(id: string, day: string): TraversedFile {
     mimeType: 'application/pdf',
     parents: ['p'],
     path: `Acme / ${id}.pdf`,
-    modifiedTime: `${day}T10:00:00.000Z`,
+    // Today's file at midnight, so it is never later than the listing
+    // whatever time the suite runs.
+    modifiedTime: `${day}T${day === TODAY ? '00' : '10'}:00:00.000Z`,
     modifiedByEmail: null,
     createdTime: '2020-01-01T10:00:00.000Z',
     size: 1,
