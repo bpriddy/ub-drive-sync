@@ -27,6 +27,8 @@ interface Row {
 const db = vi.hoisted(() => ({
   rows: [] as Row[],
   drives: new Map<string, Record<string, unknown>>(),
+  /** Drains to fail (the drain's transaction throws) before one succeeds. */
+  failDrains: 0,
 }));
 
 const m = vi.hoisted(() => ({
@@ -77,6 +79,10 @@ vi.mock('../../prisma', () => {
     accountDriveBackfillFileList: table,
     accountDrive: {
       update: async (q: { where: { id: string }; data: Record<string, unknown> }) => {
+        if (db.failDrains > 0) {
+          db.failDrains--;
+          throw new Error('timed out fetching a new connection from the pool');
+        }
         db.drives.set(q.where.id, { ...(db.drives.get(q.where.id) ?? {}), ...q.data });
       },
     },
@@ -112,6 +118,9 @@ vi.mock('../../drive/backfill-queue', () => ({
   completeDayRun: vi.fn(),
   noteDayRetry: vi.fn(),
   failDayRun: vi.fn(),
+  handBackScope: vi.fn(),
+  markDayMerged: vi.fn(),
+  takeOverMergedDay: vi.fn(),
 }));
 
 import { BackfillScopeSource, type ScopeSourceDeps } from '../scope-source';
@@ -200,32 +209,63 @@ function freshCtx(): EntityCtx {
   };
 }
 
-let rows: {
-  created: Array<{ day: string; id: string }>;
-  completed: Array<{ id: string; day: string | null; filesProcessed: number }>;
-  retried: string[];
-  failed: string[];
-};
+/** What the source did to drive_sync_runs, row by row. */
+interface RunRow {
+  id: string;
+  day: string | null;
+  status: 'running' | 'completed' | 'failed' | 'pending';
+  merged: boolean;
+}
+let runs: Map<string, RunRow>;
+/** completeDayRun calls to fail before one succeeds. */
+let failCompletes: number;
+/** What takeOverMergedDay finds: a row id per day. */
+let mergedBefore: Map<string, string>;
 
 function deps(): Partial<ScopeSourceDeps> {
+  const runningOnly = (id: string, to: RunRow['status']) => {
+    const r = runs.get(id);
+    if (!r || r.status !== 'running') return false;
+    r.status = to;
+    return true;
+  };
   return {
+    listScopeQueues: async () => 0,
     createDayRun: async (_req, day) => {
-      const id = `run-${day}`;
-      rows.created.push({ day, id });
+      const id = `run-${day}-${runs.size}`;
+      runs.set(id, { id, day, status: 'running', merged: false });
       return id;
     },
-    completeDayRun: async (id, r) => {
-      rows.completed.push({ id, day: r.day, filesProcessed: r.filesProcessed });
+    takeOverMergedDay: async (_req, day) => {
+      const id = mergedBefore.get(day) ?? null;
+      if (id) runs.set(id, { id, day, status: 'running', merged: true });
+      return id;
     },
-    noteDayRetry: async (id) => {
-      rows.retried.push(id);
+    markDayMerged: async (id) => {
+      runs.get(id)!.merged = true;
+      return true;
     },
-    failDayRun: async (id) => {
-      rows.failed.push(id);
+    completeDayRun: async (id) => {
+      if (failCompletes > 0) {
+        failCompletes--;
+        throw new Error('db blip');
+      }
+      return runningOnly(id, 'completed');
+    },
+    noteDayRetry: async () => undefined,
+    failDayRun: async (id) => runningOnly(id, 'failed'),
+    handBackScope: async (req, o) => {
+      for (const id of o.openDayRunIds ?? []) runningOnly(id, 'failed');
+      for (const id of o.drainedRunIds ?? []) runningOnly(id, 'completed');
+      return runningOnly(req.id, 'pending');
     },
     printScanOutcome: async () => undefined,
+    sleep: async () => undefined,
   };
 }
+
+const status = (id: string) => runs.get(id)?.status;
+const dayRows = () => [...runs.values()].filter((r) => r.day !== null);
 
 /** Play the scheduler for one day: read every file, then merge. */
 async function runDay(src: BackfillScopeSource) {
@@ -239,11 +279,14 @@ async function runDay(src: BackfillScopeSource) {
 beforeEach(() => {
   db.rows = [];
   db.drives = new Map();
+  db.failDrains = 0;
   loads = 0;
   m.reads = [];
   m.merges = [];
   m.stage3Failures = new Map();
-  rows = { created: [], completed: [], retried: [], failed: [] };
+  runs = new Map([['req-1', { id: 'req-1', day: null, status: 'running', merged: false }]]);
+  failCompletes = 0;
+  mergedBefore = new Map();
   m.loadEntity.mockReset().mockImplementation(async () => freshCtx());
   m.persistDriveCursor.mockReset();
   m.openDayBatch.mockReset().mockImplementation(async (files: TraversedFile[], opts) => ({
@@ -280,28 +323,41 @@ describe('BackfillScopeSource', () => {
     // and once more to find the queue empty.
     expect(m.loadEntity).toHaveBeenCalledTimes(3);
     expect(m.merges).toEqual([
-      '2024-03-02@req-1:status after 0 merge(s)',
-      '2024-03-05@run-2024-03-05:status after 1 merge(s)',
+      `2024-03-02@${first!.runId}:status after 0 merge(s)`,
+      `2024-03-05@${second!.runId}:status after 1 merge(s)`,
     ]);
-    // The request's row records the first day; the second gets its own row.
-    expect(first?.runId).toBe('req-1');
-    expect(rows.created).toEqual([{ day: '2024-03-05', id: 'run-2024-03-05' }]);
-    expect(rows.completed).toEqual([
-      { id: 'req-1', day: '2024-03-02', filesProcessed: 2 },
-      { id: 'run-2024-03-05', day: '2024-03-05', filesProcessed: 1 },
+    // Each day has its own row, completed and marked merged before its drain.
+    expect(dayRows().map((r) => [r.day, r.status, r.merged])).toEqual([
+      ['2024-03-02', 'completed', true],
+      ['2024-03-05', 'completed', true],
     ]);
-    // Drained as merged: the last drain completes the drive.
     expect(db.rows).toEqual([]);
     expect(db.drives.get('a')?.['bootstrapCompletedAt']).toBeInstanceOf(Date);
+    // The request completes only when the scope is done.
+    expect(status('req-1')).toBe('completed');
     expect(src.end).toBe('done');
-    expect(src.liveRunId).toBeNull();
+    expect(src.liveRunIds).toEqual([]);
   });
 
-  it('a scope with nothing queued completes the request row with no day', async () => {
+  it('holds its request running between two days (review 1)', async () => {
+    queueDay('2024-03-02', ['a']);
+    queueDay('2024-03-05', ['b']);
+    const src = new BackfillScopeSource(REQ, { deps: deps() });
+    await runDay(src);
+    // Day one is completed; the scope is still claimed.
+    expect(dayRows().map((r) => r.status)).toEqual(['completed']);
+    expect(status('req-1')).toBe('running');
+    expect(src.liveRunIds).toEqual(['req-1']);
+    const second = await src.openNextDay();
+    expect(src.liveRunIds).toEqual(['req-1', second!.runId]);
+  });
+
+  it('a scope with nothing queued completes its request', async () => {
     db.drives.set('a', { bootstrapCursor: new Date('2024-03-01T00:00:00Z') });
     const src = new BackfillScopeSource(REQ, { deps: deps() });
     expect(await src.openNextDay()).toBeNull();
-    expect(rows.completed).toEqual([{ id: 'req-1', day: null, filesProcessed: 0 }]);
+    expect(status('req-1')).toBe('completed');
+    expect(dayRows()).toEqual([]);
     expect(m.persistDriveCursor).toHaveBeenCalledWith(
       'acc-1',
       expect.objectContaining({ id: 'a' }),
@@ -332,36 +388,115 @@ describe('BackfillScopeSource', () => {
     await day!.readFile(0);
     const err = await day!.merge().catch((e: unknown) => e);
     expect(await src.onDayFailed(day!, err)).toEqual({ retryAfterMs: 1000 });
-    expect(rows.retried).toEqual(['req-1']);
-    expect(src.liveRunId).toBe('req-1');
+    // A gate failure: the day was not marked merged, so it is merged again.
+    expect(runs.get(day!.runId)!.merged).toBe(false);
 
-    // The day was not drained: the retry opens it again, on the same row.
     const again = await src.openNextDay();
     expect(again?.date).toBe('2024-03-02');
-    expect(again?.runId).toBe('req-1');
+    expect(again?.runId).toBe(day!.runId);
     await again!.readFile(0);
     const err2 = await again!.merge().catch((e: unknown) => e);
     expect(await src.onDayFailed(again!, err2)).toBe('stop');
-    expect(rows.failed).toEqual(['req-1']);
+    expect(m.merges).toHaveLength(2);
+    expect(status(day!.runId)).toBe('failed');
+    // The failure is on the request too, visibly.
+    expect(status('req-1')).toBe('failed');
     expect(src.end).toBe('failed');
-    expect(src.liveRunId).toBeNull();
-    expect(rows.created).toEqual([]);
-    // Its queue is intact.
+    expect(src.liveRunIds).toEqual([]);
     expect(db.rows.map((r) => r.id).sort()).toEqual(['row-2024-03-02', 'row-2024-03-05']);
   });
 
-  it('a retry that then succeeds carries on to the next day', async () => {
+  it('a drain that fails after the merge wrote is retried as the drain only (review 7)', async () => {
     queueDay('2024-03-02', ['a']);
     queueDay('2024-03-05', ['b']);
-    m.stage3Failures.set('2024-03-02', 1);
+    db.failDrains = 1;
     const src = new BackfillScopeSource(REQ, { deps: deps() });
     const day = await src.openNextDay();
     await day!.readFile(0);
-    await src.onDayFailed(day!, await day!.merge().catch((e: unknown) => e));
-    m.stage3Failures.clear();
-    expect((await runDay(src))?.date).toBe('2024-03-02');
+    const err = await day!.merge().catch((e: unknown) => e);
+    expect(String(err)).toMatch(/connection from the pool/);
+    expect(runs.get(day!.runId)!.merged).toBe(true);
+    expect(await src.onDayFailed(day!, err)).toEqual({ retryAfterMs: 60_000 });
+
+    const retry = await src.openNextDay();
+    expect(retry).toMatchObject({ date: '2024-03-02', runId: day!.runId, files: [] });
+    await retry!.merge();
+    // One merge, not two; the day drained; the scope carries on.
+    expect(m.merges).toHaveLength(1);
+    expect(status(day!.runId)).toBe('completed');
+    expect(db.rows.map((r) => r.id)).toEqual(['row-2024-03-05']);
     expect((await runDay(src))?.date).toBe('2024-03-05');
-    expect(rows.completed.map((r) => r.id)).toEqual(['req-1', 'run-2024-03-05']);
+  });
+
+  it('a day an earlier process merged is drained only (the marker, review 7)', async () => {
+    queueDay('2024-03-02', ['a']);
+    mergedBefore.set('2024-03-02', 'old-run');
+    const src = new BackfillScopeSource(REQ, { deps: deps() });
+    const day = await src.openNextDay();
+    expect(day).toMatchObject({ date: '2024-03-02', runId: 'old-run', files: [] });
+    await day!.merge();
+    expect(m.merges).toEqual([]);
+    expect(status('old-run')).toBe('completed');
+    expect(db.rows).toEqual([]);
+  });
+
+  it('a failed open is retried, and out of retries fails the request visibly (review 4)', async () => {
+    queueDay('2024-03-02', ['a']);
+    m.loadEntity.mockRejectedValueOnce(new Error('db down'));
+    const src = new BackfillScopeSource(REQ, { deps: deps(), retryBaseMs: 10 });
+    const err = await src.openNextDay().catch((e: unknown) => e);
+    expect(await src.onOpenFailed(err)).toEqual({ retryAfterMs: 10 });
+    expect(src.end).toBe('running');
+    expect((await runDay(src))?.date).toBe('2024-03-02');
+
+    m.loadEntity.mockRejectedValue(new Error('db down'));
+    const failing = new BackfillScopeSource(REQ, { deps: deps(), maxDayAttempts: 2 });
+    runs.set('req-1', { id: 'req-1', day: null, status: 'running', merged: false });
+    for (const expected of [{ retryAfterMs: 60_000 }, 'stop']) {
+      const e = await failing.openNextDay().catch((x: unknown) => x);
+      expect(await failing.onOpenFailed(e)).toEqual(expected);
+    }
+    expect(failing.end).toBe('failed');
+    expect(status('req-1')).toBe('failed');
+  });
+
+  it('not on the queue: the request itself is handed back, no second row (review 2)', async () => {
+    m.loadEntity.mockImplementation(async () => ({ ...freshCtx(), type: 'campaign' }));
+    const src = new BackfillScopeSource(REQ, { deps: deps() });
+    expect(await src.openNextDay()).toBeNull();
+    expect(src.end).toBe('not-on-queue');
+    expect(src.liveRunIds).toEqual(['req-1']);
+    expect(await src.handBack('not on the queue')).toBe(true);
+    expect(status('req-1')).toBe('pending');
+    expect(runs.size).toBe(1);
+  });
+
+  it('a hand-back with a day open fails that day, pends the request once (review 3)', async () => {
+    queueDay('2024-03-02', ['a']);
+    const src = new BackfillScopeSource(REQ, { deps: deps() });
+    const day = await src.openNextDay();
+    expect(await src.handBack('stop')).toBe(true);
+    expect(await src.handBack('stop again')).toBe(false);
+    expect(status(day!.runId)).toBe('failed');
+    expect(status('req-1')).toBe('pending');
+    expect([...runs.values()].filter((r) => r.status === 'pending')).toHaveLength(1);
+    expect(src.liveRunIds).toEqual([]);
+  });
+
+  it('a drained day whose row cannot be completed stays held, then is completed (review 6)', async () => {
+    queueDay('2024-03-02', ['a']);
+    failCompletes = 3;
+    const src = new BackfillScopeSource(REQ, { deps: deps() });
+    const day = await runDay(src);
+    // The day drained; its row is still running and held (heartbeated).
+    expect(db.rows).toEqual([]);
+    expect(status(day!.runId)).toBe('running');
+    expect(src.liveRunIds).toEqual(['req-1', day!.runId]);
+    // The scope ends: the row is completed then.
+    expect(await src.openNextDay()).toBeNull();
+    expect(status(day!.runId)).toBe('completed');
+    expect(status('req-1')).toBe('completed');
+    expect(src.liveRunIds).toEqual([]);
   });
 
   it('stops after SCHED_MAX_DAYS merged days, or after N full days', async () => {
@@ -372,6 +507,8 @@ describe('BackfillScopeSource', () => {
     expect(await byDays.openNextDay()).toBeNull();
     expect(byDays.end).toBe('trial-stopped');
     expect(db.rows.map((r) => r.id)).toEqual(['row-2024-03-03']);
+    // Still claimed until the runner hands it back.
+    expect(status('req-1')).toBe('running');
 
     db.rows = [];
     queueDay('2024-04-01', ['a']); // sparse

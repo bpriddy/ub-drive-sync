@@ -19,6 +19,8 @@ vi.mock('../../prisma', () => ({
   prisma: {
     driveSyncRun: {
       updateMany: vi.fn(async () => ({ count: 0 })),
+      // The stale reclaim's look-up: nothing stale.
+      findMany: vi.fn(async () => []),
       update: vi.fn(async () => ({})),
     },
     // A drain that waits out backoffs asks when the next row is due: none.

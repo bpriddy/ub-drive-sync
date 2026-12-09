@@ -26,7 +26,14 @@ vi.mock('../../forward/run', () => ({ runForward: m.runForward }));
 vi.mock('../../backfill', () => ({ runBackfill: vi.fn() }));
 
 import { prisma } from '../../prisma';
-import { claimPendingRequests, processBackfillQueue, resolveScopeFilter } from '../backfill-queue';
+import {
+  claimPendingRequests,
+  createDayRun,
+  handBackScope,
+  processBackfillQueue,
+  reclaimStaleClaims,
+  resolveScopeFilter,
+} from '../backfill-queue';
 
 const STAFF_ID = '00000000-0000-4000-a000-0000000000a1';
 const ACCOUNT_ID = '00000000-0000-4000-a000-0000000000b1';
@@ -136,7 +143,19 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
     expect(sleep).not.toHaveBeenCalled();
   });
 
-  describe('the scheduler claim (D54)', () => {
+  describe('the scheduler claim and one pending request per scope (D54)', () => {
+    beforeAll(async () => {
+      // gcp-universal-backend#368's migration, by hand until it is in the schema package.
+      await prisma.$executeRawUnsafe(`
+        CREATE UNIQUE INDEX IF NOT EXISTS "drive_sync_runs_one_pending_per_scope"
+          ON "drive_sync_runs" (
+            "account_id",
+            COALESCE("office_id", '00000000-0000-0000-0000-000000000000'::uuid),
+            "mode"
+          )
+          WHERE "status" = 'pending'`);
+    });
+
     const add = (accountId: string, minutesAgo: number, over: Record<string, unknown> = {}) =>
       prisma.driveSyncRun.create({
         data: {
@@ -148,18 +167,26 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
         },
       });
 
-    it('claims due rows oldest first, one per scope, skipping scopes already running', async () => {
-      const a1 = await add(ACCOUNT_ID, 30);
-      await add(ACCOUNT_ID, 20); // the same scope, later: waits
+    it('claims due rows oldest first, skipping running scopes, backoffs, day rows and forward', async () => {
+      const a = await add(ACCOUNT_ID, 30);
       const b = await add(ACCOUNT_2, 10);
-      await add(ACCOUNT_2, 40, { nextAttemptAt: new Date(Date.now() + 60_000) }); // backing off
       await add(ACCOUNT_2, 50, { mode: 'forward' });
 
       const claimed = await claimPendingRequests({ mode: 'bootstrap', limit: 10 });
-      expect(claimed.map((c) => c.id)).toEqual([a1.id, b.id]);
+      expect(claimed.map((c) => c.id)).toEqual([a.id, b.id]);
       expect(claimed[0]).toMatchObject({ attempts: 1, accountId: ACCOUNT_ID, officeId: null });
 
-      // Both scopes now have a running row: nothing more is claimable.
+      // A second request of a running scope waits; so does a backing-off one
+      // and a day row (its day set).
+      await add(ACCOUNT_ID, 5);
+      await prisma.driveSyncRun.updateMany({
+        where: { id: b.id },
+        data: { status: 'completed' },
+      });
+      await add(ACCOUNT_2, 40, { nextAttemptAt: new Date(Date.now() + 60_000) });
+      expect(await claimPendingRequests({ mode: 'bootstrap', limit: 10 })).toEqual([]);
+      await prisma.driveSyncRun.deleteMany({ where: { accountId: ACCOUNT_2 } });
+      await add(ACCOUNT_2, 40, { day: new Date('2024-03-02T00:00:00Z') });
       expect(await claimPendingRequests({ mode: 'bootstrap', limit: 10 })).toEqual([]);
     });
 
@@ -185,6 +212,53 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
           filter: { accountIds: [], scopes: [{ accountId: ACCOUNT_ID, officeId: null }] },
         }),
       ).toEqual([]);
+    });
+
+    it('backfill-pending does not claim a scope that is running in the scheduler', async () => {
+      await add(ACCOUNT_ID, 30, { status: 'running', lastHeartbeatAt: new Date() });
+      await add(ACCOUNT_ID, 20);
+      const summary = await processBackfillQueue({ sleep: shiftClock });
+      expect(summary.processed).toBe(0);
+    });
+
+    it('a hand-back keeps the place and leaves one pending row, even when the scope was queued again', async () => {
+      const ours = await add(ACCOUNT_ID, 60);
+      const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+      const day = await createDayRun(req!, '2024-03-02');
+      expect(await handBackScope(req!, { why: 'released', openDayRunIds: [day] })).toBe(true);
+      const pending = await prisma.driveSyncRun.findMany({ where: { status: 'pending' } });
+      expect(pending.map((r) => r.id)).toEqual([ours.id]);
+      expect((await prisma.driveSyncRun.findUniqueOrThrow({ where: { id: day } })).status).toBe(
+        'failed',
+      );
+
+      // Claimed again; meanwhile someone clicks Backfill for the scope.
+      const [again] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+      const click = await add(ACCOUNT_ID, 1);
+      await handBackScope(again!, { why: 'released' });
+      const after = await prisma.driveSyncRun.findMany({ where: { status: 'pending' } });
+      expect(after.map((r) => r.id)).toEqual([click.id]);
+      expect(after[0]!.requestedAt).toEqual(ours.requestedAt);
+      expect((await prisma.driveSyncRun.findUniqueOrThrow({ where: { id: ours.id } })).status).toBe(
+        'failed',
+      );
+    });
+
+    it('the stale reclaim fails a stale request whose scope is already queued', async () => {
+      const old = new Date(Date.now() - 60 * 60_000);
+      const stale = await add(ACCOUNT_ID, 60, { status: 'running', lastHeartbeatAt: old });
+      const queued = await add(ACCOUNT_ID, 30);
+      const staleDay = await add(ACCOUNT_2, 60, {
+        status: 'running',
+        lastHeartbeatAt: old,
+        day: new Date('2024-03-02T00:00:00Z'),
+      });
+      await reclaimStaleClaims();
+      const byId = async (id: string) =>
+        (await prisma.driveSyncRun.findUniqueOrThrow({ where: { id } })).status;
+      expect(await byId(stale.id)).toBe('failed');
+      expect(await byId(queued.id)).toBe('pending');
+      expect(await byId(staleDay.id)).toBe('failed');
     });
   });
 });

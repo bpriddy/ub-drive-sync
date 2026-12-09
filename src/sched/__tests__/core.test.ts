@@ -270,6 +270,45 @@ describe('Scheduler', () => {
     expect(await sched.run()).toEqual({ daysMerged: 0, daysFailed: 0, scopesStopped: ['a'] });
   });
 
+  it('retries a scope whose openNextDay rejects when its source says so', async () => {
+    const log: Log = [];
+    const a = new FakeScope('a', at(0), [{ date: '2025-01-01', files: pdfs(1) }], log, {
+      read: () => Promise.resolve(),
+    });
+    const realOpen = a.openNextDay.bind(a);
+    let fails = 1;
+    a.openNextDay = () => (fails-- > 0 ? Promise.reject(new Error('db blip')) : realOpen());
+    const decisions: unknown[] = [];
+    Object.assign(a, {
+      onOpenFailed: async (err: unknown) => {
+        decisions.push(err);
+        return { retryAfterMs: 5 };
+      },
+    });
+    const sched = scheduler(new FakeSlots(1));
+    sched.addScope(a);
+    expect(await sched.run()).toEqual({ daysMerged: 1, daysFailed: 0, scopesStopped: [] });
+    expect(decisions).toHaveLength(1);
+  });
+
+  it('drops finished scopes, so a long run does not keep them', async () => {
+    const log: Log = [];
+    const sched = scheduler(new FakeSlots(2));
+    for (const name of ['a', 'b', 'c']) {
+      sched.addScope(
+        new FakeScope(name, at(0), [{ date: '2025-01-01', files: pdfs(1) }], log, {
+          read: () => Promise.resolve(),
+        }),
+      );
+    }
+    const stopped = new FakeScope('d', at(0), [], log);
+    stopped.openNextDay = () => Promise.reject(new Error('gone'));
+    sched.addScope(stopped);
+    expect(sched.scopeCount).toBe(4);
+    await sched.run();
+    expect(sched.scopeCount).toBe(0);
+  });
+
   it('takes scopes added while running', async () => {
     const log: Log = [];
     const gate = deferred();

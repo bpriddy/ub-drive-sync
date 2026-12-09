@@ -60,6 +60,7 @@ vi.mock('../../prisma', () => {
       driveSyncRun,
       $transaction: async (cb: (tx: unknown) => unknown) =>
         cb({
+          driveSyncRun,
           // The claim's SELECT: due pending rows of the mode, oldest first,
           // skipping a scope that has a running row.
           $queryRaw: async (_strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -75,13 +76,13 @@ vi.mock('../../prisma', () => {
                 (r) =>
                   r.status === 'pending' &&
                   r.mode === mode &&
+                  !r['day'] &&
                   !running.has(`${r.accountId}:${r.officeId}`),
               )
               .sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime())
               .slice(0, limit)
               .map((r) => ({ id: r.id, account_id: r.accountId, office_id: r.officeId }));
           },
-          driveSyncRun,
         }),
     },
   };
@@ -93,9 +94,10 @@ vi.mock('../../backfill', () => ({ runBackfill: vi.fn() }));
 import {
   ClaimHeartbeat,
   claimPendingRequests,
+  completeDayRun,
   createDayRun,
-  releaseClaim,
-  requeueScope,
+  failDayRun,
+  handBackScope,
 } from '../backfill-queue';
 
 function addRow(over: Partial<Row>): Row {
@@ -173,42 +175,92 @@ describe('ClaimHeartbeat', () => {
   });
 });
 
-describe('handing a claim back', () => {
-  it('a released row is pending again at its old place, the claim not counted', async () => {
+describe('a scope held for its whole life (D54 review 1)', () => {
+  it('while its request row runs, no second request of the scope is claimed, between days too', async () => {
+    addRow({ id: 'a', requestedAt: new Date('2026-11-30T00:00:00Z') });
+    const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 5 });
+    // Someone clicks Backfill again for the same scope.
+    addRow({ id: 'again', requestedAt: new Date('2026-12-05T00:00:00Z') });
+    // Day one: its row is created, then completed.
+    const day1 = await createDayRun(req!, '2024-03-02');
+    expect(
+      await completeDayRun(day1, { day: '2024-03-02', filesProcessed: 1, captureLog: ['x'] }),
+    ).toBe(true);
+    // Between two days: the request row still holds the scope.
+    expect(await claimPendingRequests({ mode: 'bootstrap', limit: 5 })).toEqual([]);
+    expect(db.rows.find((r) => r.id === 'a')!.status).toBe('running');
+  });
+
+  it('a day row, even one reclaimed to pending, is never claimed as a request', async () => {
+    addRow({ id: 'day', day: new Date('2024-03-02T00:00:00Z') });
+    expect(await claimPendingRequests({ mode: 'bootstrap', limit: 5 })).toEqual([]);
+  });
+});
+
+describe('handBackScope (D54 review 2, 3, 6)', () => {
+  it('one transaction: request pending at its place, open day failed, drained day completed', async () => {
     const at = new Date('2026-11-30T00:00:00Z');
     addRow({ id: 'a', requestedAt: at });
-    const [claimed] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
-    expect(await releaseClaim(claimed!.id, 'released')).toBe(true);
-    expect(db.rows[0]).toMatchObject({ status: 'pending', attempts: 0, requestedAt: at });
+    const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+    const open = await createDayRun(req!, '2024-03-03');
+    const drained = await createDayRun(req!, '2024-03-02');
+
+    expect(
+      await handBackScope(req!, {
+        why: 'released',
+        openDayRunIds: [open],
+        drainedRunIds: [drained],
+      }),
+    ).toBe(true);
+
+    expect(db.rows.find((r) => r.id === 'a')).toMatchObject({
+      status: 'pending',
+      attempts: 0,
+      requestedAt: at,
+    });
+    expect(db.rows.find((r) => r.id === open)!.status).toBe('failed');
+    expect(db.rows.find((r) => r.id === drained)!.status).toBe('completed');
+    expect(db.rows.filter((r) => r.status === 'pending')).toHaveLength(1);
     // Claimable again, first in line.
     addRow({ id: 'later', accountId: 'acc-2', requestedAt: new Date('2026-12-05T00:00:00Z') });
-    const again = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
-    expect(again.map((c) => c.id)).toEqual(['a']);
+    expect((await claimPendingRequests({ mode: 'bootstrap', limit: 1 })).map((c) => c.id)).toEqual([
+      'a',
+    ]);
   });
 
-  it('a row no longer running is left alone', async () => {
-    addRow({ id: 'done', status: 'completed' });
-    expect(await releaseClaim('done', 'released')).toBe(false);
-    expect(db.rows[0]!.status).toBe('completed');
+  it('is idempotent: a second hand-back changes nothing and adds no row', async () => {
+    addRow({ id: 'a' });
+    const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+    await handBackScope(req!, { why: 'released' });
+    const before = db.rows.length;
+    expect(await handBackScope(req!, { why: 'released again' })).toBe(false);
+    expect(db.rows).toHaveLength(before);
+    expect(db.rows.filter((r) => r.status === 'pending')).toHaveLength(1);
+    expect(db.rows[0]!.attempts).toBe(0);
+  });
+});
+
+describe('day rows are only finished while running (D54 review 5)', () => {
+  it('completeDayRun and failDayRun leave a row that is no longer running alone', async () => {
+    addRow({ id: 'p', status: 'pending', day: new Date('2024-03-02T00:00:00Z') });
+    expect(
+      await completeDayRun('p', { day: '2024-03-02', filesProcessed: 1, captureLog: [] }),
+    ).toBe(false);
+    expect(await failDayRun('p', 'boom', [])).toBe(false);
+    expect(db.rows[0]!.status).toBe('pending');
   });
 
-  it('a requeued scope and a later day keep the request’s place in line', async () => {
-    const at = new Date('2026-11-30T00:00:00Z');
-    addRow({ id: 'a', requestedAt: at });
+  it('a day row keeps the day it was created with', async () => {
+    addRow({ id: 'a' });
     const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
     const dayId = await createDayRun(req!, '2024-03-02');
     expect(db.rows.find((r) => r.id === dayId)).toMatchObject({
       status: 'running',
-      requestedAt: at,
+      requestedAt: req!.requestedAt,
       day: new Date('2024-03-02T00:00:00Z'),
       requestedBy: 'dcd5d8e3-0000-4000-a000-000000000001',
     });
-    const pendingId = await requeueScope(req!, 'trial stop');
-    expect(db.rows.find((r) => r.id === pendingId)).toMatchObject({
-      status: 'pending',
-      requestedAt: at,
-      accountId: 'acc-1',
-      mode: 'bootstrap',
-    });
+    await completeDayRun(dayId, { day: null, filesProcessed: 0, captureLog: [] });
+    expect(db.rows.find((r) => r.id === dayId)!.day).toEqual(new Date('2024-03-02T00:00:00Z'));
   });
 });

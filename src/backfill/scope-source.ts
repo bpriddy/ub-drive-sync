@@ -5,22 +5,35 @@
  *
  * A day runs as tasks that share its dayCollector slots (one log capture,
  * one phase timer, one usage tally): the opening, every file read, and the
- * merge. The merge is DayBatch.merge then commitDay (the gates, the drain,
- * the run row), and prints the day's phase summary last, inside the merge
- * task, so it lands in the row's log_summary.
+ * merge. The merge is DayBatch.merge, the gates, the merged marker, then the
+ * drain and the day's run row; it prints the day's phase summary last,
+ * inside the merge task, so it lands in the row's log_summary.
  *
- * Run rows: the request's own row records the scope's first day; each later
- * day gets its own `drive_sync_runs` row (createDayRun), so snapshots and
- * proposals keep a run id per day and `day` is written on each.
+ * Rows: the request's row is the scope's claim and stays `running` for the
+ * scope's whole life here, so nothing else can claim the scope between two
+ * of its days. Each day gets its own `drive_sync_runs` row (createDayRun), so
+ * snapshots and proposals keep a run id per day and `day` is written. When
+ * the scope ends, the request completes (drained) or fails (out of
+ * retries); a stop, a trial limit or a scope not on the queue hands it back
+ * (handBack: one transaction, exactly one pending row left).
  *
- * A failed day (a read, the merge, or a gate) is retried after a backoff, a
- * bounded number of times, as the same day: it was never drained, so
- * nextQueuedDay returns it again, on the same run row. Out of retries, the
- * row fails and the scope stops; other scopes carry on.
+ * Failures:
+ *   - a day that fails before its merge wrote (a read, the merge, a gate) is
+ *     retried after a backoff as the same day, on the same row: it was never
+ *     drained, so nextQueuedDay returns it again;
+ *   - once the merge has written, the row is marked merged before the drain;
+ *     a failed drain is retried as the drain only, in this process from the
+ *     plan it kept, after a crash from the marker (takeOverMergedDay). A
+ *     crash in the middle of a merge still merges the day again on retry, as
+ *     the one-day path does;
+ *   - a failed open (the DB, the structure) is retried the same way;
+ *   - out of retries, the rows fail and the scope stops; others carry on.
  */
 import type { Args } from './args';
 import {
-  commitDay,
+  checkDayGates,
+  drainCommittedDay,
+  listScopeQueues,
   openQueuedDay,
   printScanOutcome,
   NotOnQueueError,
@@ -36,38 +49,56 @@ import {
   completeDayRun,
   createDayRun,
   failDayRun,
+  handBackScope,
+  markDayMerged,
   noteDayRetry,
+  takeOverMergedDay,
   type ClaimedRequest,
 } from '../drive/backfill-queue';
 
 /** What the source calls outside itself; the tests replace them. */
 export interface ScopeSourceDeps {
+  listScopeQueues: typeof listScopeQueues;
   openQueuedDay: typeof openQueuedDay;
-  commitDay: typeof commitDay;
+  checkDayGates: typeof checkDayGates;
+  drainCommittedDay: typeof drainCommittedDay;
   printScanOutcome: typeof printScanOutcome;
   createDayRun: typeof createDayRun;
+  takeOverMergedDay: typeof takeOverMergedDay;
+  markDayMerged: typeof markDayMerged;
   completeDayRun: typeof completeDayRun;
   noteDayRetry: typeof noteDayRetry;
   failDayRun: typeof failDayRun;
+  handBackScope: typeof handBackScope;
   now: () => number;
+  sleep: (ms: number) => Promise<void>;
 }
 
 const DEFAULT_DEPS: ScopeSourceDeps = {
+  listScopeQueues,
   openQueuedDay,
-  commitDay,
+  checkDayGates,
+  drainCommittedDay,
   printScanOutcome,
   createDayRun,
+  takeOverMergedDay,
+  markDayMerged,
   completeDayRun,
   noteDayRetry,
   failDayRun,
+  handBackScope,
   now: Date.now,
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 };
 
-/** Failed attempts at one day before the scope stops (the queue's MAX_ATTEMPTS). */
+/** Failed attempts at one day (or one open) before the scope stops (the queue's MAX_ATTEMPTS). */
 const DEFAULT_MAX_DAY_ATTEMPTS = 3;
 /** Retry backoff: 60 s, 120 s, … (the queue's), capped at 30 min. */
 const DEFAULT_RETRY_BASE_MS = 60_000;
 const RETRY_MAX_MS = 30 * 60_000;
+/** Writing a drained day's row: tries, and the pause between them. */
+const COMPLETE_TRIES = 3;
+const COMPLETE_RETRY_MS = 2_000;
 
 export interface BackfillScopeSourceOptions {
   /** Stop the scope after this many merged days (SCHED_MAX_DAYS). */
@@ -85,22 +116,28 @@ export interface BackfillScopeSourceOptions {
   deps?: Partial<ScopeSourceDeps>;
 }
 
-/** Where a scope ended: what the runner does with its request. */
+/** Where a scope ended. */
 export type ScopeEnd =
   | 'running'
-  /** The queue is drained: nothing to hand back. */
+  /** The queue is drained: its request completed. */
   | 'done'
   /** A trial limit was reached: its request goes back to pending, queue intact. */
   | 'trial-stopped'
-  /** A day ran out of retries: its row failed. */
+  /** Out of retries: its rows failed. */
   | 'failed'
-  /** Not on the backfill queue: backfill-pending's. */
+  /** Not on the backfill queue: handed back, for backfill-pending. */
   | 'not-on-queue';
 
 interface CurrentDay {
   date: string;
   runId: string;
   attempts: number;
+}
+
+/** A day whose merge wrote and whose drain is still owed. */
+interface OwedDrain {
+  opened: OpenedDay;
+  openedAt: number;
 }
 
 export class BackfillScopeSource implements ScopeSource {
@@ -117,10 +154,19 @@ export class BackfillScopeSource implements ScopeSource {
   private readonly deps: ScopeSourceDeps;
   private readonly maxDayAttempts: number;
   private readonly retryBaseMs: number;
-  /** The request's row has recorded a day (or the scope's end). */
-  private requestRowUsed = false;
   /** The day being worked on; kept across its retries. */
   private current: CurrentDay | null = null;
+  /** The current day's merge has written: a retry only drains it. */
+  private owed: OwedDrain | null = null;
+  /** The day row found merged by an earlier process: this open only drains it. */
+  private takenOver = false;
+  private openAttempts = 0;
+  /** Drained days whose row couldn't be completed: held (heartbeated) until the end. */
+  private readonly undoneRows = new Set<string>();
+  /** Tasks of this scope in flight (an open, reads, a merge). */
+  private inFlight = 0;
+  /** The request's row was finished or handed back. */
+  private settled = false;
   /** The day's log, for its run row. */
   private captureLog: string[] = [];
 
@@ -135,14 +181,50 @@ export class BackfillScopeSource implements ScopeSource {
     this.retryBaseMs = o.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
   }
 
+  /** The rows this scope holds `running` now: heartbeated while held. */
+  get liveRunIds(): string[] {
+    const ids = [...this.undoneRows];
+    if (!this.settled) ids.unshift(this.request.id);
+    if (this.current && !this.settled) ids.push(this.current.runId);
+    return ids;
+  }
+
+  /** Whether a task of this scope is running: its rows must not be handed back yet. */
+  get busy(): boolean {
+    return this.inFlight > 0;
+  }
+
+  /** Whether the request's row is finished or handed back. */
+  get isSettled(): boolean {
+    return this.settled;
+  }
+
   /**
-   * The row this scope holds as `running` now, or null: heartbeated while
-   * held, and handed back to pending if the process stops.
+   * List the drives that have no queue yet (run before the scope joins the
+   * scheduler, outside its one-at-a-time opening), retrying a failure with
+   * the backoff. Out of tries, the request fails.
    */
-  get liveRunId(): string | null {
-    if (this.end !== 'running') return null;
-    if (this.current) return this.current.runId;
-    return this.requestRowUsed ? null : this.request.id;
+  async prepare(): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      this.inFlight++;
+      try {
+        await withTaskContext({ priority: 'file', scope: this.scope, day: '' }, () =>
+          this.deps.listScopeQueues(this.args()),
+        );
+        return;
+      } catch (err) {
+        const message = summarizeError(err);
+        this.lastError = message;
+        if (attempt >= this.maxDayAttempts) {
+          await this.finish('failed', `listing the scope's drives failed: ${message}`, []);
+          throw err;
+        }
+        log(`  ⚠ listing ${this.scope} failed (attempt ${attempt}): ${message}`);
+      } finally {
+        this.inFlight--;
+      }
+      await this.deps.sleep(this.backoff(attempt));
+    }
   }
 
   async openNextDay(): Promise<DayHandle | null> {
@@ -151,10 +233,127 @@ export class BackfillScopeSource implements ScopeSource {
       this.end = 'trial-stopped';
       return null;
     }
+    this.inFlight++;
+    try {
+      return await this.open();
+    } finally {
+      this.inFlight--;
+    }
+  }
+
+  async onDayFailed(day: DayHandle, err: unknown): Promise<{ retryAfterMs: number } | 'stop'> {
+    this.daysFailed++;
+    const message = summarizeError(err);
+    this.lastError = message;
+    const current = this.current;
+    if (!current || current.date !== day.date) {
+      await this.finish('failed', message, this.captureLog);
+      return 'stop';
+    }
+    current.attempts++;
+    const mergedDay = this.owed ? current.date : null;
+    this.captureLog.push(
+      '',
+      `[day ${day.date} failed${mergedDay ? ' after its merge wrote' : ''}, attempt ${current.attempts}/${this.maxDayAttempts}] ${message}`,
+    );
+    if (current.attempts >= this.maxDayAttempts) {
+      await this.deps
+        .failDayRun(current.runId, message, this.captureLog, mergedDay)
+        .catch(() => undefined);
+      this.current = null;
+      await this.finish('failed', `day ${day.date}: ${message}`, this.captureLog);
+      return 'stop';
+    }
+    await this.deps
+      .noteDayRetry(current.runId, message, this.captureLog, mergedDay)
+      .catch(() => undefined);
+    const retryAfterMs = this.backoff(current.attempts);
+    console.warn(
+      JSON.stringify({
+        msg: 'sched.day_retry',
+        scope: this.scope,
+        day: day.date,
+        runId: current.runId,
+        attempts: current.attempts,
+        drainOnly: mergedDay !== null,
+        retryAfterMs,
+        error: message,
+      }),
+    );
+    return { retryAfterMs };
+  }
+
+  async onOpenFailed(err: unknown): Promise<{ retryAfterMs: number } | 'stop'> {
+    const message = summarizeError(err);
+    this.lastError = message;
+    this.openAttempts++;
+    if (this.openAttempts >= this.maxDayAttempts) {
+      if (this.current) {
+        await this.deps
+          .failDayRun(this.current.runId, message, this.captureLog, null)
+          .catch(() => undefined);
+        this.current = null;
+      }
+      await this.finish('failed', `opening the next day failed: ${message}`, this.captureLog);
+      return 'stop';
+    }
+    const retryAfterMs = this.backoff(this.openAttempts);
+    console.warn(
+      JSON.stringify({
+        msg: 'sched.open_retry',
+        scope: this.scope,
+        attempts: this.openAttempts,
+        retryAfterMs,
+        error: message,
+      }),
+    );
+    return { retryAfterMs };
+  }
+
+  /**
+   * Hand the scope back (a stop, a trial limit, a scope not on the queue): one
+   * transaction leaves its request pending at its place in line, fails its
+   * open day row (not drained), completes a drained day's row. Idempotent:
+   * never two pending rows, never none. The caller makes sure no task of the
+   * scope is running (`busy`).
+   */
+  async handBack(why: string): Promise<boolean> {
+    if (this.settled) return false;
+    const done = await this.deps.handBackScope(this.request, {
+      why,
+      openDayRunIds: this.current ? [this.current.runId] : [],
+      drainedRunIds: [...this.undoneRows],
+    });
+    this.settled = true;
+    this.current = null;
+    this.undoneRows.clear();
+    return done;
+  }
+
+  /** Try once more to complete the drained days' rows still held. */
+  async flushUndone(): Promise<void> {
+    for (const runId of [...this.undoneRows]) {
+      const ok = await this.deps
+        .completeDayRun(runId, { day: null, filesProcessed: 0, captureLog: [] })
+        .then(
+          () => true,
+          () => false,
+        );
+      if (ok) this.undoneRows.delete(runId);
+    }
+  }
+
+  // ── internals ──
+
+  private async open(): Promise<DayHandle | null> {
+    const openedAt = this.deps.now();
+    // A day whose merge wrote: drain it again from the plan kept (no reload,
+    // no second merge).
+    if (this.owed) return this.drainOnlyHandle(this.owed);
     const args = this.args();
     const captureLog: string[] = [];
     const collector = dayCollector(captureLog);
-    const openedAt = this.deps.now();
+    this.takenOver = false;
     let opened: OpenedDay | null;
     try {
       opened = await withTaskContext(
@@ -175,74 +374,22 @@ export class BackfillScopeSource implements ScopeSource {
         this.end = 'not-on-queue';
         return null;
       }
-      // No day to retry (the scheduler stops a scope whose open rejects):
-      // the row it holds fails, as a request out of retries does.
-      const message = summarizeError(err);
-      this.lastError = message;
-      this.daysFailed++;
-      captureLog.push('', `[opening the next day failed] ${message}`);
-      const live = this.liveRunId;
-      if (live) await this.deps.failDayRun(live, message, captureLog).catch(() => undefined);
-      this.end = 'failed';
-      throw err;
+      this.captureLog = captureLog;
+      throw err; // onOpenFailed decides
     }
+    this.openAttempts = 0;
     if (!opened) {
-      // Caught up. The request's row records the end if no day did.
-      if (!this.requestRowUsed) {
-        this.requestRowUsed = true;
-        await this.deps.completeDayRun(this.request.id, {
-          day: null,
-          filesProcessed: 0,
-          captureLog,
-        });
-      }
-      this.end = 'done';
+      await this.finish('done', null, captureLog);
       return null;
     }
     this.captureLog = captureLog;
+    if (this.takenOver) {
+      log(`  ↻ ${opened.date} was merged by an earlier run: draining it only`);
+      this.owed = { opened, openedAt };
+      return this.drainOnlyHandle(this.owed);
+    }
     return this.handle(opened, collector.slots, openedAt);
   }
-
-  async onDayFailed(day: DayHandle, err: unknown): Promise<{ retryAfterMs: number } | 'stop'> {
-    this.daysFailed++;
-    const message = summarizeError(err);
-    this.lastError = message;
-    const current = this.current;
-    if (!current || current.date !== day.date) {
-      // The day failed before its run row was named: nothing to retry on.
-      this.end = 'failed';
-      return 'stop';
-    }
-    current.attempts++;
-    this.captureLog.push(
-      '',
-      `[day ${day.date} failed, attempt ${current.attempts}/${this.maxDayAttempts}] ${message}`,
-    );
-    if (current.attempts >= this.maxDayAttempts) {
-      await this.deps.failDayRun(current.runId, message, this.captureLog).catch(() => undefined);
-      this.end = 'failed';
-      return 'stop';
-    }
-    await this.deps.noteDayRetry(current.runId, message, this.captureLog).catch(() => undefined);
-    const retryAfterMs = Math.min(
-      this.retryBaseMs * Math.pow(2, current.attempts - 1),
-      RETRY_MAX_MS,
-    );
-    console.warn(
-      JSON.stringify({
-        msg: 'sched.day_retry',
-        scope: this.scope,
-        day: day.date,
-        runId: current.runId,
-        attempts: current.attempts,
-        retryAfterMs,
-        error: message,
-      }),
-    );
-    return { retryAfterMs };
-  }
-
-  // ── internals ──
 
   private args(): Args {
     return {
@@ -255,6 +402,10 @@ export class BackfillScopeSource implements ScopeSource {
     };
   }
 
+  private backoff(attempt: number): number {
+    return Math.min(this.retryBaseMs * Math.pow(2, attempt - 1), RETRY_MAX_MS);
+  }
+
   /** The trial's stop rules (SCHED_MAX_DAYS, SCHED_STOP_AFTER_FULL_DAYS). */
   private trialDone(): boolean {
     const { maxDays, stopAfterFullDays } = this.o;
@@ -262,18 +413,50 @@ export class BackfillScopeSource implements ScopeSource {
     return stopAfterFullDays !== undefined && this.fullDays >= stopAfterFullDays;
   }
 
-  /** The run row a day is recorded under: the same one for a retried day. */
+  /**
+   * The run row a day is recorded under: the same one for a retried day; an
+   * earlier process's row when it had merged the day (drained only); else a
+   * new row.
+   */
   private async runIdFor(date: string): Promise<string> {
     if (this.current?.date === date) return this.current.runId;
-    let runId: string;
-    if (!this.requestRowUsed) {
-      runId = this.request.id;
-      this.requestRowUsed = true;
-    } else {
-      runId = await this.deps.createDayRun(this.request, date);
+    if (this.current) {
+      // The day it was on is gone from the queue (drained elsewhere): close its row.
+      await this.deps
+        .failDayRun(this.current.runId, 'superseded: the day left the queue', [])
+        .catch(() => undefined);
     }
+    const merged = await this.deps.takeOverMergedDay(this.request, date);
+    this.takenOver = merged !== null;
+    const runId = merged ?? (await this.deps.createDayRun(this.request, date));
     this.current = { date, runId, attempts: 0 };
     return runId;
+  }
+
+  /** Finish the request's row (done or failed) and end the scope. */
+  private async finish(
+    end: 'done' | 'failed',
+    error: string | null,
+    captureLog: string[],
+  ): Promise<void> {
+    this.end = end;
+    await this.flushUndone();
+    if (this.settled) return;
+    this.settled = true;
+    const summary = [
+      ...captureLog.slice(-20),
+      '',
+      `[scheduler] ${this.daysMerged} day(s) merged, ${this.daysFailed} failed attempt(s)`,
+    ];
+    if (end === 'done') {
+      await this.deps
+        .completeDayRun(this.request.id, { day: null, filesProcessed: 0, captureLog: summary })
+        .catch(() => undefined);
+    } else {
+      await this.deps
+        .failDayRun(this.request.id, error ?? 'failed', summary)
+        .catch(() => undefined);
+    }
   }
 
   private handle(opened: OpenedDay, slots: Map<string, unknown>, openedAt: number): DayHandle {
@@ -282,7 +465,6 @@ export class BackfillScopeSource implements ScopeSource {
     const date = opened.date;
     const files = Array.from({ length: opened.batch.size }, (_, i) => opened.batch.profile(i));
     const beginRead = this.o.beginRead;
-    const captureLog = this.captureLog;
     const deps = this.deps;
     const args = this.args();
     return {
@@ -293,39 +475,96 @@ export class BackfillScopeSource implements ScopeSource {
       // The file tasks and the merge share the day's slots (its log, timer, tally).
       readFile: (i) => {
         const reservation = beginRead?.(files[i]!);
+        this.inFlight++;
         return withTaskContext({ priority: 'file', scope, day: date, slots }, () =>
           reservation ? reservation.run(() => opened.batch.readFile(i)) : opened.batch.readFile(i),
-        );
+        ).finally(() => this.inFlight--);
       },
-      merge: () =>
-        withTaskContext({ priority: 'merge', scope, day: date, slots }, async () => {
+      merge: () => {
+        this.inFlight++;
+        return withTaskContext({ priority: 'merge', scope, day: date, slots }, async () => {
           const mergeStart = deps.now();
           const outcome = await opened.batch.merge();
           await deps.printScanOutcome(outcome, date, deps.now() - mergeStart);
-          const completeRun: CompleteRun = async (r) => {
-            log(`  ✓ Day ${r.day} committed (${r.filesProcessed} file(s))`);
-            printPhaseSummary(deps.now() - openedAt);
-            log('');
-            // The day is drained: a failed bookkeeping write must not fail
-            // it (a retry would open the next day). The row stays running
-            // until the process ends and is then reclaimed or released.
-            await deps
-              .completeDayRun(runId, { day: r.day, filesProcessed: r.filesProcessed, captureLog })
-              .catch((err: unknown) =>
-                console.error(
-                  JSON.stringify({
-                    msg: 'sched.complete_run_failed',
-                    runId,
-                    error: err instanceof Error ? err.message : String(err),
-                  }),
-                ),
-              );
-          };
-          await deps.commitDay(args, opened.sc, opened.plan, outcome, completeRun);
-          this.daysMerged++;
-          if (files.length >= (this.o.fullDayMinFiles ?? Infinity)) this.fullDays++;
-          this.current = null;
-        }),
+          // A gate failure (DayGateError) re-runs the whole day.
+          deps.checkDayGates(args, opened.plan, outcome);
+          // The merge's writes are in: from here a retry only drains.
+          this.owed = { opened, openedAt };
+          await deps.markDayMerged(runId, date);
+          await this.drain(this.owed);
+        }).finally(() => this.inFlight--);
+      },
     };
+  }
+
+  /** A day whose merge already wrote: no files, and a merge that only drains. */
+  private drainOnlyHandle(owed: OwedDrain): DayHandle {
+    const { opened } = owed;
+    const date = opened.date;
+    const runId = this.current!.runId;
+    return {
+      scope: this.scope,
+      date,
+      runId,
+      files: [],
+      readFile: () => Promise.reject(new Error('a drain-only day has no files')),
+      merge: () => {
+        this.inFlight++;
+        return withTaskContext({ priority: 'merge', scope: this.scope, day: date }, () =>
+          this.drain(owed),
+        ).finally(() => this.inFlight--);
+      },
+    };
+  }
+
+  /** Drain the merged day and complete its row; the day then counts as merged. */
+  private async drain(owed: OwedDrain): Promise<void> {
+    const { opened, openedAt } = owed;
+    const runId = this.current!.runId;
+    const captureLog = this.captureLog;
+    const deps = this.deps;
+    const completeRun: CompleteRun = async (r) => {
+      log(`  ✓ Day ${r.day} committed (${r.filesProcessed} file(s))`);
+      printPhaseSummary(deps.now() - openedAt);
+      log('');
+      await this.completeRow(runId, {
+        day: r.day,
+        filesProcessed: r.filesProcessed,
+        captureLog,
+      });
+    };
+    await deps.drainCommittedDay(this.args(), opened.sc, opened.plan, completeRun);
+    this.owed = null;
+    this.current = null;
+    this.daysMerged++;
+    if (opened.files.length >= (this.o.fullDayMinFiles ?? Infinity)) this.fullDays++;
+  }
+
+  /**
+   * Complete a drained day's row, retrying. The day is drained either way, so
+   * a row that still can't be written is held (heartbeated, never reclaimed)
+   * and completed when the scope is handed back.
+   */
+  private async completeRow(
+    runId: string,
+    r: { day: string; filesProcessed: number; captureLog: string[] },
+  ): Promise<void> {
+    for (let attempt = 1; attempt <= COMPLETE_TRIES; attempt++) {
+      try {
+        await this.deps.completeDayRun(runId, r);
+        return;
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            msg: 'sched.complete_run_failed',
+            runId,
+            attempt,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        if (attempt < COMPLETE_TRIES) await this.deps.sleep(COMPLETE_RETRY_MS);
+      }
+    }
+    this.undoneRows.add(runId);
   }
 }

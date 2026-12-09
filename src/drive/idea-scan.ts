@@ -21,6 +21,9 @@
  */
 
 import { prisma } from '../prisma';
+import { config } from '../config';
+import { withDbConnection } from '../limits';
+import { withAccountLock } from '../sched/account-lock';
 import { accountFolderIds } from './scope';
 import { logger } from '../logger';
 import { extractIdeasFromFile, type ExtractedIdea } from './idea-extraction';
@@ -59,7 +62,7 @@ export interface IdeaScanContext {
   known: KnownIdea[] | null;
   /**
    * The account's idea generation `known` was loaded at (see
-   * withAccountIdeas). Another scope's write moves the generation on and the
+   * mergeIdeaCandidates). Another scope's write moves the generation on and the
    * cache is reloaded before the next merge.
    */
   knownGen?: number;
@@ -72,30 +75,15 @@ export interface IdeaScanContext {
 // account could each miss the other's new idea and create it twice, so every
 // merge of an account runs under the account's lock, and a cache loaded
 // before another scope wrote is reloaded. Within one scope the accept chain
-// already runs merges one at a time.
+// already runs merges one at a time. The lock is held across the Gemini
+// match too: match-then-create must be atomic across the offices, so an
+// account's merges queue behind one another (other accounts don't wait).
 
-const accountLocks = new Map<string, Promise<void>>();
 const accountGen = new Map<string, number>();
 
 /** The lock key: the account, which every office's scope shares. */
 function ideaAccountKey(ctx: IdeaScanContext): string {
   return ctx.accountId ?? `folder:${ctx.accountExternalId}`;
-}
-
-/** Run `fn` holding the account's idea lock; locks of other accounts don't wait. */
-export async function withAccountIdeas<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = accountLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const mine = new Promise<void>((r) => (release = r));
-  const tail = prev.then(() => mine);
-  accountLocks.set(key, tail);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (accountLocks.get(key) === tail) accountLocks.delete(key);
-  }
 }
 
 export function createIdeaScanContext(args: {
@@ -171,7 +159,7 @@ export async function mergeIdeaCandidates(
 ): Promise<void> {
   if (args.ideas.length === 0) return;
   const key = ideaAccountKey(ctx);
-  await withAccountIdeas(key, async () => {
+  await withAccountLock(`ideas:${key}`, async () => {
     const gen = accountGen.get(key) ?? 0;
     // Another scope of the account wrote ideas since this cache was loaded.
     if (ctx.known !== null && ctx.knownGen !== gen) ctx.known = null;
@@ -238,18 +226,20 @@ async function mergeUnderLock(
           continue;
         }
         if (ctx.apply && !target.id.startsWith('dryrun:')) {
-          await prisma.$transaction([
-            prisma.idea.update({ where: { id: target.id }, data: { facets: mergedFacets } }),
-            prisma.ideaChange.create({
-              data: {
-                ideaId: target.id,
-                property: 'facets',
-                previousValueText: renderFacets(target.facets),
-                valueText: renderFacets(mergedFacets),
-                changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-              },
-            }),
-          ]);
+          await withDbConnection(() =>
+            prisma.$transaction([
+              prisma.idea.update({ where: { id: target.id }, data: { facets: mergedFacets } }),
+              prisma.ideaChange.create({
+                data: {
+                  ideaId: target.id,
+                  property: 'facets',
+                  previousValueText: renderFacets(target.facets),
+                  valueText: renderFacets(mergedFacets),
+                  changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
+                },
+              }),
+            ]),
+          );
         }
         target.facets = mergedFacets; // advance the in-memory memory
         ctx.stats.ideasUpdated += 1;
@@ -257,27 +247,31 @@ async function mergeUnderLock(
       } else {
         let newId = `dryrun:${ctx.stats.ideasCreated}`;
         if (ctx.apply) {
-          const created = await prisma.$transaction(async (tx) => {
-            const c = await tx.idea.create({
-              data: {
-                accountExternalId: ctx.accountExternalId,
-                ...(args.campaignExternalId ? { campaignExternalId: args.campaignExternalId } : {}),
-                name: idea.name,
-                facets: mergedFacets,
-                sourceFileId: args.file.id,
-              },
-            });
-            await tx.ideaChange.create({
-              data: {
-                ideaId: c.id,
-                property: 'facets',
-                previousValueText: null,
-                valueText: renderFacets(mergedFacets),
-                changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-              },
-            });
-            return c;
-          });
+          const created = await withDbConnection(() =>
+            prisma.$transaction(async (tx) => {
+              const c = await tx.idea.create({
+                data: {
+                  accountExternalId: ctx.accountExternalId,
+                  ...(args.campaignExternalId
+                    ? { campaignExternalId: args.campaignExternalId }
+                    : {}),
+                  name: idea.name,
+                  facets: mergedFacets,
+                  sourceFileId: args.file.id,
+                },
+              });
+              await tx.ideaChange.create({
+                data: {
+                  ideaId: c.id,
+                  property: 'facets',
+                  previousValueText: null,
+                  valueText: renderFacets(mergedFacets),
+                  changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
+                },
+              });
+              return c;
+            }, txOptions()),
+          );
           newId = created.id;
           wrote = true;
         }
@@ -295,4 +289,10 @@ async function mergeUnderLock(
     );
   }
   return wrote;
+}
+
+/** The scheduler's wait for a pooled connection (D54); unset (a unit suite): Prisma's default. */
+function txOptions(): { maxWait?: number } {
+  const maxWait = (config as { PERSIST_TX_MAX_WAIT_MS?: number }).PERSIST_TX_MAX_WAIT_MS;
+  return maxWait === undefined ? {} : { maxWait };
 }

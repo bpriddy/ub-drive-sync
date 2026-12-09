@@ -420,28 +420,54 @@ end in this process, many scopes at once, through the scheduler
 `MAX_REQUESTS_PER_INVOCATION`. `backfill-pending` is unchanged and stays the
 one-day-per-row path for one release.
 
+- **Listing.** A claimed scope first lists the drives that have no queue
+  yet (H's page-by-page listing; at most 2 scopes list at once), before it
+  joins the scheduler, so a big first listing doesn't hold up other scopes.
 - **Days.** A scope's days merge one at a time, oldest first; its next day
   opens only after the previous one drained. Every day loads the entity and
   the structure fresh (`openQueuedDay` in `src/backfill/run.ts`), reads its
-  files as separate tasks, then merges (`DayBatch.merge`, then `commitDay`:
-  the gates, the drain, the run row).
-- **Run rows.** The request's row records the scope's first day. Each later
-  day gets its own `drive_sync_runs` row (requested by the system staff, at
-  the request's `requested_at`), with `day`, `files_processed` and the day's
-  log tail, so `drive_sync_runs` stays one row per scope and day.
+  files as separate tasks, then merges (`DayBatch.merge`, the gates, the
+  merged marker, the drain, the day's run row).
+- **Run rows.** The request's row is the scope's claim: it stays `running`
+  for the scope's whole life in the execution, so nothing else (this
+  process, another execution, `backfill-pending`) can claim the scope
+  between two of its days. Every day gets its own `drive_sync_runs` row
+  (requested by the system staff, at the request's `requested_at`, `day` set
+  from creation), with `files_processed` and the day's log tail. The request
+  completes when the queue is drained (its log ends with the days merged).
 - **Claims.** Rows are claimed in batches (`claimPendingRequests`: SKIP
   LOCKED, oldest first, one per scope, never a scope that already has a
-  running row) while fewer than `MAX_OPEN_SCOPES` scopes are open. One
-  `updateMany` heartbeats every live row every 5 min; stale rows are still
-  reclaimed after 15 min. With nothing claimed and nothing running for
+  running row, never a day row) while fewer than `MAX_OPEN_SCOPES` scopes
+  are open. `backfill-pending`'s claim skips a running scope too. One
+  `updateMany` heartbeats every held row every 5 min. Stale rows are still
+  reclaimed after 15 min: a stale day row fails, a stale request goes back
+  to pending. With nothing claimed and nothing running for
   `SCHED_IDLE_EXIT_MS` the execution exits.
-- **Failures.** A failed day (a read, the merge or a gate) is retried after
-  60 s, then 120 s, as the same day on the same row (it was never drained).
-  After 3 attempts its row fails and the scope stops; others carry on. The
-  exit code is 1 when any scope failed (`exit-code.ts`).
-- **Stopping.** On SIGTERM, or at exit, every scope still open goes back to
-  `pending` at its old place in line, its queue intact: its running row is
-  released, or, between two days, a new pending request is written.
+- **One pending request per scope.** A unique index
+  (`drive_sync_runs_one_pending_per_scope`, gcp-universal-backend#368)
+  allows one pending request per scope and mode. Every path that queues a
+  row treats a violation as "already queued": a hand-back cancels its own
+  request and gives the queued one its place in line, the stale reclaim and
+  the legacy retry fail their row with a note, the continuation and the
+  forward-all enqueue skip.
+- **Failures.** A day that fails before its merge wrote (a read, the merge
+  or a gate) is retried after 60 s, then 120 s, as the same day on the same
+  row (it was never drained). Once the merge has written, the row is marked
+  merged (the first line of its `log_summary` is `[merged] <day>`; no
+  schema change) before the drain; a failed drain is retried as the drain
+  only, in the process from the plan it kept, or after a crash from the
+  marker (`takeOverMergedDay`). A crash in the middle of a merge still
+  merges the day again, as the one-day path does. A failed open (the DB,
+  the structure) is retried the same way. After 3 attempts the rows fail
+  and the scope stops; others carry on. The exit code is 1 when any scope
+  failed (`exit-code.ts`).
+- **Stopping.** On SIGTERM, or at exit, nothing new starts and the running
+  tasks get up to 8 s. Each scope with nothing running is then handed back
+  in one transaction: its request pending at its old place in line, its
+  open day row failed, its queue intact. A scope whose task outlives that is
+  never handed back under it: its request stays `running` and the stale
+  reclaim hands it back once the process is gone. Either way a scope ends
+  with exactly one pending request.
 - **Limits.** File reads start only when their resources have room: the
   file slots (`FILE_SLOTS`), the paced APIs (a Sheets file doesn't start
   while another one is still waiting to get its call through a busy pacer),
@@ -450,7 +476,14 @@ one-day-per-row path for one release.
   budget (`DOWNLOAD_INFLIGHT_BYTES`), and Google-native reads in flight
   (`NATIVE_READS_MAX`, default 16). Gemini (`GEMINI_CONCURRENCY_*`) serves
   merges first. DB writes hold one of `DB_CONNECTION_LIMIT` connections;
-  `persistTarget`'s transaction waits up to `PERSIST_TX_MAX_WAIT_MS` for one.
+  the persist and drain transactions wait up to `PERSIST_TX_MAX_WAIT_MS`.
+  `DRIVE_CALLS_PER_SEC` and `DRIVE_INFLIGHT_INITIAL` set the process's Drive
+  limiter for every mode, so they also apply to `backfill-pending` (and
+  forward sync) when it runs with the same environment; only the scheduler
+  adapts the in-flight cap.
+- **Ideas.** An account's idea merges run under a per-account lock, the
+  Gemini match included (match-then-create must be atomic across its
+  offices), so one account's merges queue behind one another.
 
 ### Trial controls
 
@@ -493,7 +526,8 @@ sparse phase alone, `SCHED_MAX_DAYS=10` instead. Tune `FILE_SLOTS`,
   [scheduler-metrics.md](scheduler-metrics.md).
 - `[limits.adapt]`: an adaptive limit (Gemini, Drive) moved.
 - `[sched.run] {json}`: once, at exit: per scope its end (`done`,
-  `trial-stopped`, `failed`, `not-on-queue`, or `running` if handed back),
+  `trial-stopped`, `failed`, `not-on-queue`, `released` when handed back at
+  the stop, or `running` when a task outlived the stop grace),
   days merged and failed, and days per hour; the totals; and the process's
   peak RSS (`peakRssMiB`).
 - Each day's run row carries that day's own log tail and phase summary.

@@ -54,7 +54,16 @@ vi.mock('../../prisma', () => {
   return {
     prisma: {
       driveSyncRun: {
-        updateMany: vi.fn(async () => ({ count: 0 })),
+        // The stale reclaim's look-up finds nothing; the retry's flip back to
+        // pending (a guarded updateMany, one row per id) applies to the row.
+        findMany: vi.fn(async () => []),
+        updateMany: vi.fn(
+          async ({ where, data }: { where: { id?: string }; data: Record<string, unknown> }) => {
+            if (typeof where.id !== 'string') return { count: 0 };
+            await update({ where: { id: where.id }, data });
+            return { count: 1 };
+          },
+        ),
         update,
         count: async ({ where }: { where: { id: { in: string[] }; status: string } }) =>
           db.rows.filter((r) => where.id.in.includes(r.id) && r.status === where.status).length,

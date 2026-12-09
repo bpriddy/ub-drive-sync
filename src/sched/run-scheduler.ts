@@ -12,11 +12,20 @@
  *   - the Drive limiter's in-flight cap following limits().driveAimd.
  *
  * Claims: while it has room for more open scopes it claims pending requests
- * (claimPendingRequests), one ScopeSource each, and holds them with one
- * batched heartbeat. With nothing claimed and nothing running for
- * `idleExitMs` it exits. On stop (the abort signal: Cloud Run's SIGTERM) or
- * exit, a scope still open goes back to pending at its old place in line,
- * its queue intact; so does a scope stopped by a trial limit.
+ * (claimPendingRequests), one ScopeSource each. A claimed scope first lists
+ * the drives that have no queue yet (at most `listingConcurrency` scopes at
+ * once), outside the scheduler's one-at-a-time day opening, then joins the
+ * scheduler. Every row held is in one batched heartbeat. With nothing
+ * claimed and nothing running for `idleExitMs` it exits.
+ *
+ * Ending: a drained scope completes its request, a scope out of retries
+ * fails it (both in the source). A trial stop, a scope not on the queue, a
+ * stop (the abort signal: Cloud Run's SIGTERM) or the exit hands the scope
+ * back: one transaction, exactly one pending row, at its place in line. A
+ * scope with a task still running is never handed back: on a stop the
+ * runner waits up to `stopGraceMs` for its tasks; one still running then
+ * keeps its request `running`, which the stale reclaim hands back once the
+ * process is gone, so a scope never ends up with no pending request or two.
  */
 import { config } from '../config';
 import { limits, setLimitsObserver, type Limits } from '../limits';
@@ -27,13 +36,12 @@ import {
   ClaimHeartbeat,
   claimPendingRequests,
   reclaimStaleClaims,
-  releaseClaim,
-  requeueScope,
   resolveScopeFilter,
   type ClaimedRequest,
   type ScopeFilter,
 } from '../drive/backfill-queue';
 import { BackfillScopeSource, type BackfillScopeSourceOptions } from '../backfill/scope-source';
+import { CapacityCounter } from '../limits/counter';
 import { Scheduler, type RunResult } from './core';
 import { SchedMetrics } from './metrics';
 import { ReservingProbe, type GatePacer } from './probe';
@@ -43,8 +51,6 @@ import type { ResourceName } from './types';
 export interface RunSchedulerDeps {
   claim: typeof claimPendingRequests;
   resolveFilter: typeof resolveScopeFilter;
-  release: typeof releaseClaim;
-  requeue: typeof requeueScope;
   reclaim: typeof reclaimStaleClaims;
   heartbeat: (liveIds: () => string[]) => { start(): void; stop(): void };
   makeSource: (req: ClaimedRequest, o: BackfillScopeSourceOptions) => BackfillScopeSource;
@@ -60,8 +66,6 @@ export interface RunSchedulerDeps {
 const DEFAULT_DEPS: RunSchedulerDeps = {
   claim: claimPendingRequests,
   resolveFilter: resolveScopeFilter,
-  release: releaseClaim,
-  requeue: requeueScope,
   reclaim: reclaimStaleClaims,
   heartbeat: (liveIds) => new ClaimHeartbeat(liveIds),
   makeSource: (req, o) => new BackfillScopeSource(req, o),
@@ -86,10 +90,14 @@ export interface RunSchedulerOptions {
   /** How often the metrics are ticked. */
   tickEveryMs?: number;
   maxOpenScopes?: number;
-  /** Stop: no new work, claims released (main.ts aborts it on SIGTERM). */
+  /** Scopes listing their drives' first queue at once. */
+  listingConcurrency?: number;
+  /** On a stop, how long to wait for running tasks before handing scopes back. */
+  stopGraceMs?: number;
+  /** Stop: no new work, idle scopes handed back (main.ts aborts it on SIGTERM). */
   signal?: AbortSignal;
   /** Passed to each ScopeSource (retry backoff, attempts). */
-  source?: Pick<BackfillScopeSourceOptions, 'maxDayAttempts' | 'retryBaseMs'>;
+  source?: Pick<BackfillScopeSourceOptions, 'maxDayAttempts' | 'retryBaseMs' | 'deps'>;
   deps?: Partial<RunSchedulerDeps>;
 }
 
@@ -108,20 +116,25 @@ export interface SchedulerRunSummary {
   scopes: ScopeSummary[];
   daysMerged: number;
   daysFailed: number;
-  /** Scopes whose day ran out of retries: their rows failed. */
+  /** Scopes out of retries: their request failed. */
   failed: number;
   /** Always 0: a scope handed back is not a failure (it keeps its place). */
   requeuedAtExit: number;
-  /** Scopes handed back to pending (stopped, or not on the queue). */
+  /** Scopes handed back to pending (a stop, a trial limit, not on the queue). */
   released: number;
-  /** Scopes stopped by a trial limit, their request back to pending. */
+  /** Scopes stopped by a trial limit (counted in `released` too). */
   trialStopped: number;
+  /** Scopes left running at a stop (a task outlived the grace): the stale reclaim hands them back. */
+  leftRunning: number;
   durationMs: number;
   peakRssMiB: number;
 }
 
 const DEFAULT_CLAIM_EVERY_MS = 5_000;
 const DEFAULT_TICK_EVERY_MS = 5_000;
+const DEFAULT_LISTING_CONCURRENCY = 2;
+/** Cloud Run kills the container 10 s after SIGTERM. */
+const DEFAULT_STOP_GRACE_MS = 8_000;
 /** The stale-row reclaim also runs while the process lives (rows of a dead other execution). */
 const RECLAIM_EVERY_MS = 5 * 60_000;
 
@@ -179,19 +192,26 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
     now: d.now,
     sleep: d.sleep,
   });
+  const listings = new CapacityCounter(
+    'fileSlot',
+    o.listingConcurrency ?? DEFAULT_LISTING_CONCURRENCY,
+  );
 
+  /** Scopes claimed and not yet settled: listing, or in the scheduler. */
   const sources: BackfillScopeSource[] = [];
+  /** What finished scopes leave behind: only their summary (memory stays flat). */
+  const finished: ScopeSummary[] = [];
   /** Rows not to claim again in this process (ours, and those handed back). */
   const excluded = new Set<string>();
-  const handled = new Set<BackfillScopeSource>();
   let released = 0;
   let trialStopped = 0;
+  let leftRunning = 0;
   let daysMerged = 0;
   let daysFailed = 0;
+  /** Listings in flight: the loop doesn't exit idle under them. */
+  let listing = 0;
 
-  const heartbeat = d.heartbeat(() =>
-    sources.map((s) => s.liveRunId).filter((id): id is string => id !== null),
-  );
+  const heartbeat = d.heartbeat(() => sources.flatMap((s) => s.liveRunIds));
   const ticker = setInterval(() => metrics.tick(), o.tickEveryMs ?? DEFAULT_TICK_EVERY_MS);
   ticker.unref();
 
@@ -204,60 +224,54 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
   o.signal?.addEventListener('abort', onAbort);
   if (o.signal?.aborted) stopping = true;
 
-  /** The row each scope handed back, so a second pass doesn't hand it back twice. */
-  const handedBack = new Map<BackfillScopeSource, string | null>();
+  const summarize = (s: BackfillScopeSource, end: string): ScopeSummary => ({
+    scope: s.scope,
+    requestId: s.request.id,
+    end,
+    daysMerged: s.daysMerged,
+    daysFailed: s.daysFailed,
+    daysPerHour: round2(metrics.scopeRate(s.scope).daysPerHour),
+    lastError: s.lastError,
+  });
 
-  /**
-   * Hand back a scope that ended without draining: its running row back to
-   * pending, or, between two days (no row running), a new pending request;
-   * either way at its old place in line.
-   */
-  const handBack = async (s: BackfillScopeSource, why: string): Promise<void> => {
-    const live = s.liveRunId;
-    if (handedBack.has(s) && handedBack.get(s) === live) return;
-    handedBack.set(s, live);
+  /** Drop a settled scope, keeping only its summary. */
+  const retire = (s: BackfillScopeSource, end: string): void => {
+    const i = sources.indexOf(s);
+    if (i >= 0) sources.splice(i, 1);
+    finished.push(summarize(s, end));
+  };
+
+  /** Hand an idle scope back (one transaction; one pending row). */
+  const handBack = async (s: BackfillScopeSource, why: string): Promise<boolean> => {
     try {
-      if (live) {
-        if (await d.release(live, why)) released++;
-      } else {
-        excluded.add(await d.requeue(s.request, why));
-        released++;
-      }
+      if (await s.handBack(why)) released++;
+      return true;
     } catch (err) {
-      // Left running: the stale reclaim hands it back after 15 minutes.
+      // Left running: the stale reclaim hands it back once the process is gone.
       console.error(
         JSON.stringify({
-          msg: 'sched.release_failed',
+          msg: 'sched.hand_back_failed',
           scope: s.scope,
           error: err instanceof Error ? err.message : String(err),
         }),
       );
+      return false;
     }
   };
 
   /** Settle what each newly ended scope leaves behind. */
   const settleEnded = async (): Promise<void> => {
-    for (const s of sources) {
-      if (s.end === 'running' || handled.has(s)) continue;
-      handled.add(s);
+    for (const s of [...sources]) {
+      if (s.end === 'running' || s.busy) continue;
       if (s.end === 'trial-stopped') {
         trialStopped++;
-        try {
-          excluded.add(
-            await d.requeue(s.request, `trial stop after ${s.daysMerged} day(s) (scheduler)`),
-          );
-        } catch (err) {
-          console.error(
-            JSON.stringify({
-              msg: 'sched.requeue_failed',
-              scope: s.scope,
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
-        }
+        await handBack(s, `trial stop after ${s.daysMerged} day(s) (scheduler); queue intact`);
       } else if (s.end === 'not-on-queue') {
         await handBack(s, 'not on the backfill queue: left for backfill-pending');
+      } else {
+        await s.flushUndone();
       }
+      retire(s, s.end);
     }
   };
 
@@ -270,6 +284,30 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
       wake?.();
       return r;
     });
+  };
+
+  /** List a claimed scope's new drives (bounded), then hand it to the scheduler. */
+  const admit = (s: BackfillScopeSource): void => {
+    listing++;
+    void listings
+      .acquire()
+      .then(async (release) => {
+        try {
+          if (stopping) return;
+          await s.prepare();
+          if (stopping) return;
+          scheduler.addScope(s);
+          if (!runP) startRun();
+        } catch {
+          // prepare() failed the request after its retries: settleEnded retires it.
+        } finally {
+          release();
+        }
+      })
+      .finally(() => {
+        listing--;
+        wake?.();
+      });
   };
 
   let filter: ScopeFilter | null = null;
@@ -285,8 +323,7 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
     let idleSince = d.now();
     while (!stopping) {
       await settleEnded();
-      const open = sources.filter((s) => s.end === 'running').length;
-      const room = maxOpenScopes - open;
+      const room = maxOpenScopes - sources.length;
       if (room > 0) {
         if (d.now() - lastReclaim >= RECLAIM_EVERY_MS) {
           await d.reclaim();
@@ -308,16 +345,15 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
             ...o.source,
           });
           sources.push(s);
-          scheduler.addScope(s);
           log(
             `[sched.run] claimed ${req.id} (${s.scope}, requested ${req.requestedAt.toISOString()})`,
           );
+          admit(s);
         }
       }
-      if (!runP && sources.some((s) => s.end === 'running')) startRun();
-      if (runP) idleSince = d.now();
+      if (runP || listing > 0 || sources.length > 0) idleSince = d.now();
       else if (d.now() - idleSince >= o.idleExitMs) break;
-      // Wait for the next look: the run ending, the claim interval, or a stop.
+      // Wait for the next look: the run ending, a listing ending, the claim interval, or a stop.
       await new Promise<void>((r) => {
         wake = r;
         void d.sleep(o.claimEveryMs ?? DEFAULT_CLAIM_EVERY_MS).then(r);
@@ -326,23 +362,31 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
     }
   } finally {
     o.signal?.removeEventListener('abort', onAbort);
-    // A stop hands the claims back first: Cloud Run kills the container
-    // seconds after SIGTERM, and a merge may run for minutes.
-    const why = 'released: the scheduler stopped before this scope finished';
-    const stopped = runP ? scheduler.stop() : Promise.resolve();
+    // No new work; the tasks running get the grace to settle (a merge that
+    // completes in it hands back cleanly after it).
+    if (runP) {
+      const settled = scheduler.stop().then(() => runP);
+      await Promise.race([settled, d.sleep(o.stopGraceMs ?? DEFAULT_STOP_GRACE_MS)]);
+    }
     await settleEnded();
-    for (const s of sources) if (s.end === 'running') await handBack(s, why);
-    await stopped;
-    if (runP) await runP;
-    // Tasks that were running have settled: a merge that finished since has
-    // completed the row handed back (its scope then needs a new request), and
-    // a day opened since holds a new row.
-    await settleEnded();
-    for (const s of sources) {
-      if (s.end !== 'running') continue;
-      const before = handedBack.get(s);
-      if (before !== undefined && before !== s.liveRunId) handedBack.delete(s);
+    const why = 'released: the scheduler stopped before this scope finished; queue intact';
+    for (const s of [...sources]) {
+      if (s.busy) {
+        // A task still writes for it: never hand it back under that task.
+        leftRunning++;
+        console.warn(
+          JSON.stringify({
+            msg: 'sched.left_running',
+            scope: s.scope,
+            requestId: s.request.id,
+            hint: 'a task outlived the stop grace; the stale reclaim hands the request back',
+          }),
+        );
+        retire(s, 'running');
+        continue;
+      }
       await handBack(s, why);
+      retire(s, 'released');
     }
     heartbeat.stop();
     clearInterval(ticker);
@@ -353,21 +397,14 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
 
   const peakRssMiB = Math.round((process.resourceUsage().maxRSS * 1024) / 1024 / 1024);
   const summary: SchedulerRunSummary = {
-    scopes: sources.map((s) => ({
-      scope: s.scope,
-      requestId: s.request.id,
-      end: s.end,
-      daysMerged: s.daysMerged,
-      daysFailed: s.daysFailed,
-      daysPerHour: round2(metrics.scopeRate(s.scope).daysPerHour),
-      lastError: s.lastError,
-    })),
+    scopes: finished,
     daysMerged,
     daysFailed,
-    failed: sources.filter((s) => s.end === 'failed').length,
+    failed: finished.filter((s) => s.end === 'failed').length,
     requeuedAtExit: 0,
     released,
     trialStopped,
+    leftRunning,
     durationMs: d.now() - startedAt,
     peakRssMiB,
   };

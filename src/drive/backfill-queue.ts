@@ -134,9 +134,29 @@ function backoffMs(attempts: number): number {
  */
 async function reclaimStaleRunning(): Promise<number> {
   const cutoff = new Date(Date.now() - STALE_RUNNING_MS);
-  const res = await prisma.driveSyncRun.updateMany({
+  // A scheduler's day row (D54: its day is set when it is created) is a
+  // record, not a request: if its process died, the day failed (a merged
+  // marker on it stays, so the next claim only drains the day). Its scope's
+  // request row is reset to pending below and carries the scope on.
+  await prisma.driveSyncRun.updateMany({
     where: {
       status: 'running',
+      day: { not: null },
+      lastHeartbeatAt: { lt: cutoff },
+    },
+    data: {
+      status: 'failed',
+      completedAt: new Date(),
+      errorMessage: 'stale: the scheduler running this day died; its request carries the scope on',
+    },
+  });
+  // Back to pending one row at a time: one pending request per scope is a
+  // unique index (gcp-universal-backend#368), so a row whose scope already
+  // has a pending request is failed as a duplicate instead.
+  const stale = await prisma.driveSyncRun.findMany({
+    where: {
+      status: 'running',
+      day: null,
       OR: [
         { lastHeartbeatAt: { lt: cutoff } },
         // Legacy rows pre-heartbeat — fall back to started_at so we don't
@@ -146,12 +166,58 @@ async function reclaimStaleRunning(): Promise<number> {
         { lastHeartbeatAt: null, startedAt: { lt: cutoff } },
       ],
     },
-    data: {
-      status: 'pending',
-      errorMessage: 'reclaimed: stale running (heartbeat missed — worker died)',
-    },
+    select: { id: true },
   });
-  return res.count;
+  let reclaimed = 0;
+  for (const { id } of stale) {
+    if (
+      await toPendingOrDuplicate(
+        id,
+        { errorMessage: 'reclaimed: stale running (heartbeat missed — worker died)' },
+        'reclaimed: stale running, but its scope already has a pending request',
+      )
+    ) {
+      reclaimed++;
+    }
+  }
+  return reclaimed;
+}
+
+/**
+ * A unique violation: Prisma's P2002, or Postgres 23505 from raw SQL. Since
+ * gcp-universal-backend#368 a second pending request for a scope is one
+ * (`drive_sync_runs_one_pending_per_scope`): it means "already queued".
+ */
+export function isUniqueViolation(err: unknown): boolean {
+  const e = err as { code?: unknown; meta?: { code?: unknown } } | null;
+  return e?.code === 'P2002' || e?.code === '23505' || e?.meta?.code === '23505';
+}
+
+/**
+ * Flip a running row to pending with `data`; when its scope already has a
+ * pending request (the unique index), fail it instead with `duplicateNote`:
+ * the scope stays queued once. Only a running row is touched. Returns true
+ * when the row went back to pending.
+ */
+async function toPendingOrDuplicate(
+  id: string,
+  data: Prisma.DriveSyncRunUpdateManyMutationInput,
+  duplicateNote: string,
+): Promise<boolean> {
+  try {
+    const res = await prisma.driveSyncRun.updateMany({
+      where: { id, status: 'running' },
+      data: { ...data, status: 'pending' },
+    });
+    return res.count > 0;
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err;
+    await prisma.driveSyncRun.updateMany({
+      where: { id, status: 'running' },
+      data: { status: 'failed', completedAt: new Date(), errorMessage: duplicateNote },
+    });
+    return false;
+  }
 }
 
 /**
@@ -175,12 +241,20 @@ async function claimNext(): Promise<{
 } | null> {
   return prisma.$transaction(async (tx) => {
     const rows = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM drive_sync_runs
-      WHERE status = 'pending'
-        AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
-      ORDER BY requested_at
+      SELECT d.id FROM drive_sync_runs d
+      WHERE d.status = 'pending'
+        AND d.day IS NULL
+        AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= NOW())
+        -- A scope already running (here, or in the scheduler, D54) waits.
+        AND NOT EXISTS (
+          SELECT 1 FROM drive_sync_runs r
+          WHERE r.status = 'running'
+            AND r.account_id = d.account_id
+            AND r.office_id IS NOT DISTINCT FROM d.office_id
+        )
+      ORDER BY d.requested_at
       LIMIT 1
-      FOR UPDATE SKIP LOCKED
+      FOR UPDATE OF d SKIP LOCKED
     `;
     if (rows.length === 0) return null;
     const jobId = rows[0]!.id;
@@ -267,7 +341,8 @@ function sleep(ms: number): Promise<void> {
  * processing. If the trigger fails the continuation request stays
  * `pending` for the next manual click or scheduled invocation to pick up.
  */
-type ContinuationOutcome = 'triggered' | 'row_write_failed' | 'trigger_failed' | 'misconfig';
+type ContinuationOutcome =
+  'triggered' | 'already_queued' | 'row_write_failed' | 'trigger_failed' | 'misconfig';
 
 async function scheduleContinuation(
   parentRequestId: string,
@@ -310,6 +385,14 @@ async function scheduleContinuation(
     });
     continuationId = created.id;
   } catch (err) {
+    if (isUniqueViolation(err)) {
+      // The scope already has a pending request: it is the continuation.
+      // Keep draining (no successor was triggered) so this process claims it.
+      console.log(
+        JSON.stringify({ msg: 'backfill-queue.continuation.already_queued', parentRequestId }),
+      );
+      return 'already_queued';
+    }
     console.error(
       JSON.stringify({
         msg: 'backfill-queue.continuation.write_failed',
@@ -574,26 +657,24 @@ async function processOne(req: {
         error: message,
       }),
     );
-    await prisma.driveSyncRun
-      .update({
-        where: { id: req.id },
-        data: {
-          status: 'pending',
-          startedAt: null,
-          errorMessage: message,
-          logSummary: tailLogSummary(captureLog),
-          nextAttemptAt,
-        },
-      })
-      .catch((updateErr) => {
-        console.error(
-          JSON.stringify({
-            msg: 'backfill-queue.retry_persist_error',
-            requestId: req.id,
-            error: updateErr instanceof Error ? updateErr.message : String(updateErr),
-          }),
-        );
-      });
+    await toPendingOrDuplicate(
+      req.id,
+      {
+        startedAt: null,
+        errorMessage: message,
+        logSummary: tailLogSummary(captureLog),
+        nextAttemptAt,
+      },
+      `${message} — not re-queued: its scope already has a pending request, which retries it`,
+    ).catch((updateErr: unknown) => {
+      console.error(
+        JSON.stringify({
+          msg: 'backfill-queue.retry_persist_error',
+          requestId: req.id,
+          error: updateErr instanceof Error ? updateErr.message : String(updateErr),
+        }),
+      );
+    });
     return { kind: 'retried' };
   } finally {
     // Stop the heartbeat regardless of outcome (completed, retried,
@@ -706,22 +787,73 @@ export async function processBackfillQueue(
   return summary;
 }
 
+/**
+ * forward-all's enqueue: a `forward` request for every eligible scope that has
+ * none pending or running. A scope queued between the check and the create
+ * hits the one-pending-per-scope index (gcp-universal-backend#368) and counts
+ * as in flight, not as a failure.
+ */
+export async function enqueueForwardRuns(
+  scopes: ReadonlyArray<{ accountId: string; officeId: string | null }>,
+): Promise<{ enqueued: number; skippedInFlight: number }> {
+  let enqueued = 0;
+  let skippedInFlight = 0;
+  for (const sc of scopes) {
+    const inFlight = await prisma.driveSyncRun.findFirst({
+      where: {
+        accountId: sc.accountId,
+        officeId: sc.officeId,
+        mode: 'forward',
+        status: { in: ['pending', 'running'] },
+      },
+      select: { id: true },
+    });
+    if (inFlight) {
+      skippedInFlight += 1;
+      continue;
+    }
+    try {
+      await prisma.driveSyncRun.create({
+        data: {
+          accountId: sc.accountId,
+          officeId: sc.officeId,
+          mode: 'forward',
+          requestedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
+          allRemaining: false,
+          logSummary: 'scheduled forward-all enqueue',
+        },
+      });
+    } catch (err) {
+      if (!isUniqueViolation(err)) throw err;
+      skippedInFlight += 1;
+      continue;
+    }
+    enqueued += 1;
+  }
+  return { enqueued, skippedInFlight };
+}
+
 // ── Scheduler claims (D54, ub-drive-sync#115) ───────────────────────────────
 //
 // The `scheduler` mode is one long-lived execution that runs many scopes at
 // once. It claims pending requests in batches (claimPendingRequests) while it
-// has room, holds each with the `running` status and one batched heartbeat
-// (ClaimHeartbeat) instead of a long lock, and has no continuation chain and
-// no MAX_REQUESTS_PER_INVOCATION: a scope runs to the end of its queue in
-// this process. A request's row records the scope's first day; each later
-// day gets its own row (createDayRun), so drive_sync_runs stays one row per
-// scope and day. A scope still open when the process stops goes back to
-// pending at its old place in line (releaseClaim / requeueScope).
+// has room, and has no continuation chain and no MAX_REQUESTS_PER_INVOCATION:
+// a scope runs to the end of its queue in this process.
+//
+// The request's row is the scope's claim, held `running` for the scope's
+// whole life in the process, so no other claim (here, another execution, or
+// backfill-pending's claimNext) can take the scope between two of its days.
+// Every day is recorded on its own row (createDayRun: `day` is set when it is
+// created, which also keeps day rows out of every claim), so drive_sync_runs
+// stays one row per scope and day. One batched heartbeat covers them all
+// (ClaimHeartbeat). When the scope ends, its request completes (drained),
+// fails (out of retries), or is handed back to pending at its old place in
+// line (handBackScope: a stop, a trial limit, a scope not on the queue).
 //
 // processBackfillQueue above is unchanged: `backfill-pending` stays the
 // legacy one-day-per-row path for one release.
 
-/** A request the scheduler claimed: the scope's first day is recorded on it. */
+/** A request the scheduler claimed: the scope's claim while it runs. */
 export interface ClaimedRequest {
   id: string;
   accountId: string;
@@ -771,12 +903,12 @@ const CLAIM_SELECT = {
 } as const;
 
 /**
- * Claim up to `limit` due pending rows of `mode`, oldest request first, in
- * one transaction (FOR UPDATE SKIP LOCKED, as claimNext). A row is skipped
- * when its scope already has a running row (this process's own day rows, or
- * a backfill-pending execution's), when it is in `excludeIds`, or when it is
- * outside `filter`. Two pending rows of one scope are never claimed together:
- * the later one stays pending.
+ * Claim up to `limit` due pending requests of `mode`, oldest first, in one
+ * transaction (FOR UPDATE SKIP LOCKED, as claimNext). A row is skipped when
+ * its scope already has a running row (this process's claims and day rows,
+ * or a backfill-pending execution's), when it is a day row, when it is in
+ * `excludeIds`, or when it is outside `filter`. Two pending rows of one scope
+ * are never claimed together: the later one stays pending.
  */
 export async function claimPendingRequests(o: {
   mode: string;
@@ -807,6 +939,7 @@ export async function claimPendingRequests(o: {
       SELECT d.id, d.account_id, d.office_id FROM drive_sync_runs d
       WHERE d.status = 'pending'
         AND d.mode = ${o.mode}
+        AND d.day IS NULL
         AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= NOW())
         AND NOT (d.id = ANY(${exclude}::uuid[]))
         AND NOT EXISTS (
@@ -845,10 +978,16 @@ export async function claimPendingRequests(o: {
       select: CLAIM_SELECT,
     });
     return claimed.sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
-  });
+  }, schedulerTx());
 }
 
-/** reclaimStaleRunning, for the scheduler: on start and on its heartbeat. */
+/** The scheduler's transactions wait PERSIST_TX_MAX_WAIT_MS for a pooled connection (D54). */
+function schedulerTx(): { maxWait?: number } {
+  const maxWait = (config as { PERSIST_TX_MAX_WAIT_MS?: number }).PERSIST_TX_MAX_WAIT_MS;
+  return maxWait === undefined ? {} : { maxWait };
+}
+
+/** reclaimStaleRunning, for the scheduler: on start and every few minutes. */
 export function reclaimStaleClaims(): Promise<number> {
   return reclaimStaleRunning();
 }
@@ -900,48 +1039,87 @@ export class ClaimHeartbeat {
 }
 
 /**
- * Hand a running row back: pending again, at its old place in line
- * (requested_at is never touched), and the claim not counted as an attempt.
- * Only a row still running is changed.
+ * Hand a scope back, in one transaction: its request row is pending again at
+ * its old place in line (requested_at untouched, the claim not counted as an
+ * attempt); its open day row, if any, is failed as released (the day was not
+ * drained: the next claim reads it again); a day row whose day drained but
+ * whose completion failed is completed. The request is the scope's only row
+ * this process leaves pending, so a hand-back leaves exactly one. Only rows
+ * still running are touched, so a second hand-back changes nothing.
+ * Returns whether the request was handed back.
  */
-export async function releaseClaim(id: string, note: string): Promise<boolean> {
-  const res = await prisma.driveSyncRun.updateMany({
-    where: { id, status: 'running' },
-    data: {
-      status: 'pending',
-      startedAt: null,
-      attempts: { decrement: 1 },
-      logSummary: note,
-    },
-  });
-  return res.count > 0;
+export async function handBackScope(
+  req: ClaimedRequest,
+  o: { why: string; openDayRunIds?: readonly string[]; drainedRunIds?: readonly string[] },
+): Promise<boolean> {
+  try {
+    return await handBackTx(req, o, 'pending');
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err;
+    // The scope already has a pending request (someone clicked Backfill
+    // meanwhile; the unique index, gcp-universal-backend#368): ours is
+    // cancelled, and the queued one takes our place in line.
+    return handBackTx(req, o, 'superseded');
+  }
+}
+
+async function handBackTx(
+  req: ClaimedRequest,
+  o: { why: string; openDayRunIds?: readonly string[]; drainedRunIds?: readonly string[] },
+  as: 'pending' | 'superseded',
+): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    const now = new Date();
+    if (o.openDayRunIds && o.openDayRunIds.length > 0) {
+      await tx.driveSyncRun.updateMany({
+        where: { id: { in: [...o.openDayRunIds] }, status: 'running' },
+        data: { status: 'failed', completedAt: now, errorMessage: o.why },
+      });
+    }
+    if (o.drainedRunIds && o.drainedRunIds.length > 0) {
+      await tx.driveSyncRun.updateMany({
+        where: { id: { in: [...o.drainedRunIds] }, status: 'running' },
+        data: { status: 'completed', completedAt: now, errorMessage: null },
+      });
+    }
+    if (as === 'pending') {
+      const res = await tx.driveSyncRun.updateMany({
+        where: { id: req.id, status: 'running' },
+        data: {
+          status: 'pending',
+          startedAt: null,
+          attempts: { decrement: 1 },
+          logSummary: o.why,
+        },
+      });
+      return res.count > 0;
+    }
+    const res = await tx.driveSyncRun.updateMany({
+      where: { id: req.id, status: 'running' },
+      data: {
+        status: 'failed',
+        completedAt: now,
+        errorMessage: `${o.why} — superseded: the scope already has a pending request`,
+      },
+    });
+    await tx.driveSyncRun.updateMany({
+      where: {
+        accountId: req.accountId,
+        officeId: req.officeId,
+        mode: req.mode,
+        status: 'pending',
+        requestedAt: { gt: req.requestedAt },
+      },
+      data: { requestedAt: req.requestedAt },
+    });
+    return res.count > 0;
+  }, schedulerTx());
 }
 
 /**
- * A scope whose rows are all finished but whose queue is not (a trial stop,
- * or a stop between two days): a new pending request for it, at the
- * original request's place in line. Returns its id.
- */
-export async function requeueScope(req: ClaimedRequest, note: string): Promise<string> {
-  const row = await prisma.driveSyncRun.create({
-    data: {
-      accountId: req.accountId,
-      officeId: req.officeId,
-      mode: req.mode,
-      allRemaining: true,
-      requestedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-      requestedAt: req.requestedAt,
-      logSummary: note,
-    },
-    select: { id: true },
-  });
-  return row.id;
-}
-
-/**
- * The run row of a scope's later day (the first day is recorded on the
- * request's own row): running from now, recorded as the system staff like
- * the continuation rows, at the request's place in line, with its day.
+ * A day's run row (D54): running from now, recorded as the system staff like
+ * the continuation rows, at the request's place in line, with its `day` set
+ * from the start (which keeps it out of every claim).
  */
 export async function createDayRun(req: ClaimedRequest, day: string): Promise<string> {
   const now = new Date();
@@ -965,47 +1143,123 @@ export async function createDayRun(req: ClaimedRequest, day: string): Promise<st
   return row.id;
 }
 
-/** A day's row, done: completed with its day and files and the tail of its log. */
+/** The first line of a day row's log once its merge has written (D54). */
+export const MERGED_MARKER = '[merged]';
+
+/**
+ * Mark a day row as merged, before its drain: the merge's writes are in, so
+ * a retry, in this process or after a crash, only drains the day again
+ * (markers live on the first line of log_summary: no schema change).
+ */
+export async function markDayMerged(id: string, day: string): Promise<boolean> {
+  const res = await prisma.driveSyncRun.updateMany({
+    where: { id, status: 'running' },
+    data: { logSummary: `${MERGED_MARKER} ${day}: merged; the drain follows` },
+  });
+  return res.count > 0;
+}
+
+/**
+ * A day row of this scope for `day` whose merge has written but whose drain
+ * never finished (its process died, or it was handed back): taken over,
+ * running again, so the day is only drained. Null when there is none.
+ */
+export async function takeOverMergedDay(req: ClaimedRequest, day: string): Promise<string | null> {
+  const row = await prisma.driveSyncRun.findFirst({
+    where: {
+      accountId: req.accountId,
+      officeId: req.officeId,
+      mode: req.mode,
+      day: new Date(`${day}T00:00:00Z`),
+      status: { in: ['running', 'failed'] },
+      logSummary: { startsWith: MERGED_MARKER },
+    },
+    orderBy: { startedAt: 'desc' },
+    select: { id: true },
+  });
+  if (!row) return null;
+  const now = new Date();
+  await prisma.driveSyncRun.update({
+    where: { id: row.id },
+    data: {
+      status: 'running',
+      completedAt: null,
+      lastHeartbeatAt: now,
+      errorMessage: null,
+    },
+  });
+  return row.id;
+}
+
+/**
+ * A row done: completed with its day and files and the tail of its log. Only
+ * a row still running: returns false when it is not (handed back meanwhile).
+ */
 export async function completeDayRun(
   id: string,
   r: { day: string | null; filesProcessed: number; captureLog: string[] },
-): Promise<void> {
-  await prisma.driveSyncRun.update({
-    where: { id },
+): Promise<boolean> {
+  const res = await prisma.driveSyncRun.updateMany({
+    where: { id, status: 'running' },
     data: {
       status: 'completed',
       completedAt: new Date(),
-      filesProcessed: r.filesProcessed,
-      day: r.day ? new Date(`${r.day}T00:00:00Z`) : null,
-      logSummary: tailLogSummary(r.captureLog),
+      // A day row keeps the day it was created with; a request row has none.
+      ...(r.day ? { day: new Date(`${r.day}T00:00:00Z`), filesProcessed: r.filesProcessed } : {}),
+      ...(r.captureLog.length > 0 ? { logSummary: tailLogSummary(r.captureLog) } : {}),
       nextAttemptAt: null,
       errorMessage: null,
     },
   });
+  return res.count > 0;
 }
 
-/** A day that failed and will be retried in this process: its row keeps running, with the error. */
-export async function noteDayRetry(id: string, error: string, captureLog: string[]): Promise<void> {
-  await prisma.driveSyncRun.update({
-    where: { id },
+/** A day row's log: the merged marker first when its merge has written, then the tail. */
+function dayLog(captureLog: string[], mergedDay: string | null): string {
+  const tail = tailLogSummary(captureLog);
+  return mergedDay ? `${MERGED_MARKER} ${mergedDay}: merged; the drain follows\n${tail}` : tail;
+}
+
+/**
+ * A day that failed and will be retried in this process: its row keeps
+ * running, with the error. `mergedDay`: its merge had written (the marker stays).
+ */
+export async function noteDayRetry(
+  id: string,
+  error: string,
+  captureLog: string[],
+  mergedDay: string | null = null,
+): Promise<void> {
+  await prisma.driveSyncRun.updateMany({
+    where: { id, status: 'running' },
     data: {
       errorMessage: error,
-      logSummary: tailLogSummary(captureLog),
+      logSummary: dayLog(captureLog, mergedDay),
       attempts: { increment: 1 },
     },
   });
 }
 
-/** A day out of retries: its row fails, terminally, as processOne's last attempt does. */
-export async function failDayRun(id: string, error: string, captureLog: string[]): Promise<void> {
-  await prisma.driveSyncRun.update({
-    where: { id },
+/**
+ * A row out of retries: failed, terminally, as processOne's last attempt is.
+ * Only a running row. A day whose merge had written keeps its marker, so the
+ * next claim only drains it.
+ */
+export async function failDayRun(
+  id: string,
+  error: string,
+  captureLog: string[],
+  mergedDay: string | null = null,
+): Promise<boolean> {
+  const res = await prisma.driveSyncRun.updateMany({
+    where: { id, status: 'running' },
     data: {
       status: 'failed',
       completedAt: new Date(),
       errorMessage: error,
-      logSummary: tailLogSummary(captureLog),
+      logSummary: dayLog(captureLog, mergedDay),
       nextAttemptAt: null,
     },
   });
+  return res.count > 0;
 }

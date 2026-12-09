@@ -2,6 +2,7 @@
 // former scripts/backfill.ts monolith — behavior-preserving reorganization.
 import { writeFileSync } from 'node:fs';
 import { config } from '../config';
+import { withDbConnection } from '../limits';
 import { prisma } from '../prisma';
 import { reconcileCandidates } from '../drive/insight-reconcile';
 import type { Attributor } from '../drive/structure';
@@ -347,25 +348,7 @@ export async function prepareScope(args: Args, sc: ScopeContext): Promise<ScopeP
   if (queueMode) {
     const drives = sources.map((src) => src.drive as ScopeDrive & { id: string });
     const ids = drives.map((d) => d.id);
-    const withRows = await timed('queue_load', () => drivesWithQueue(ids));
-    for (const src of sources) {
-      const drive = src.drive as ScopeDrive & { id: string };
-      // A line: the drive was listed, carry on draining (no rows left: it is
-      // completed below). No line: list the drive and write its queue. Rows
-      // with no line are a partial queue, left by a run that died while
-      // listing: never drained, but discarded and listed again.
-      if (drive.backfillLine !== null) continue;
-      if (withRows.has(drive.id)) {
-        // The line may have been set since the scope was loaded.
-        if (!(await isPartialQueue(drive.id))) continue;
-        const discarded = await discardPartialQueue(drive.id);
-        log(`  Discarded a partial queue (${src.label}): ${discarded} row(s); listing again`);
-      }
-      if (sources.length > 1) log(`  Drive: ${src.label}`);
-      await timed('queue_write', () =>
-        listAndQueueDrive(drive, src.folderId, src.label, lineYmd, listedAt),
-      );
-    }
+    await listUnlistedDrives(sources, lineYmd, listedAt);
     const q = await timed('queue_next', () => nextQueuedDay(ids));
     span = await queueSpan(ids);
     if (q) {
@@ -458,6 +441,69 @@ export async function prepareScope(args: Args, sc: ScopeContext): Promise<ScopeP
   }
   log('');
   return { sources, queueMode, lineYmd, nextDay, queuedRowIds, span, driveOfFile, activeDates };
+}
+
+/** Scope sources as prepareScope walks them. */
+type ScopeSources = ScopePlan['sources'];
+
+/**
+ * The scope's drives that should be on the queue: an account scan's
+ * unfinished drives, when every one is in account_drives (queue mode).
+ */
+function queueSourcesOf(args: Args, ctx: EntityCtx): ScopeSources | null {
+  if (ctx.type !== 'account' || args.dryrun || args.flat) return null;
+  const sources = ctx.scope.drives
+    .filter((drive) => !drive.bootstrapCompletedAt)
+    .map((drive) => ({ drive, folderId: drive.folderId, label: drive.name }));
+  if (sources.length === 0 || sources.some((src) => src.drive.id === null)) return null;
+  return sources;
+}
+
+/**
+ * List every queue-mode drive that has no line yet and write its queue. A
+ * drive with a line was listed: carry on draining (no rows left: it is
+ * completed when the scope is caught up). Rows with no line are a partial
+ * queue, left by a run that died while listing: never drained, but
+ * discarded and listed again.
+ */
+async function listUnlistedDrives(
+  sources: ScopeSources,
+  lineYmd: string,
+  listedAt: string,
+): Promise<number> {
+  const ids = sources.map((src) => src.drive.id as string);
+  const withRows = await timed('queue_load', () => drivesWithQueue(ids));
+  let listed = 0;
+  for (const src of sources) {
+    const drive = src.drive as ScopeDrive & { id: string };
+    if (drive.backfillLine !== null) continue;
+    if (withRows.has(drive.id)) {
+      // The line may have been set since the scope was loaded.
+      if (!(await isPartialQueue(drive.id))) continue;
+      const discarded = await discardPartialQueue(drive.id);
+      log(`  Discarded a partial queue (${src.label}): ${discarded} row(s); listing again`);
+    }
+    if (sources.length > 1) log(`  Drive: ${src.label}`);
+    await timed('queue_write', () =>
+      listAndQueueDrive(drive, src.folderId, src.label, lineYmd, listedAt),
+    );
+    listed++;
+  }
+  return listed;
+}
+
+/**
+ * The scheduler's first step for a claimed scope (D54): list the drives that
+ * have no queue yet, outside the scheduler's one-at-a-time day opening, so
+ * a big drive's listing doesn't hold up other scopes. Returns the drives
+ * listed; a scope not on the queue lists nothing (openQueuedDay reports it).
+ */
+export async function listScopeQueues(args: Args): Promise<number> {
+  const { ctx } = await loadScopeEntity(args);
+  const sources = queueSourcesOf(args, ctx);
+  if (!sources) return 0;
+  const listedAt = new Date().toISOString();
+  return listUnlistedDrives(sources, listedAt.slice(0, 10), listedAt);
 }
 
 function logPersistMode(args: Args): void {
@@ -592,6 +638,20 @@ export async function commitDay(
   outcome: BatchOutcome,
   completeRun?: CompleteRun,
 ): Promise<{ bootstrapCompleted: boolean }> {
+  checkDayGates(args, plan, outcome);
+  return drainCommittedDay(args, sc, plan, completeRun);
+}
+
+/** A day held back by a gate: its merge must run again (not only its drain). */
+export class DayGateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DayGateError';
+  }
+}
+
+/** commitDay's gates: throws DayGateError when the day must not be committed. */
+export function checkDayGates(args: Args, plan: ScopePlan, outcome: BatchOutcome): void {
   const nextDay = plan.nextDay;
   if (!nextDay) throw new Error('commitDay: the plan has no day to commit');
   // Day-commit gate: a synthesis/apply/propose failure means at least
@@ -600,7 +660,7 @@ export async function commitDay(
   // permanent loss (the day-walk never revisits a committed day).
   // Dryrun previews report the count but complete normally.
   if (!args.dryrun && outcome.stage3Failures > 0) {
-    throw new Error(
+    throw new DayGateError(
       `${outcome.stage3Failures} entity stage-3 failure(s) on ${nextDay.date} — day NOT committed; the queue retry re-runs it`,
     );
   }
@@ -609,10 +669,26 @@ export async function commitDay(
   // The retry writes the day's rows again (append-only: one more row per
   // file for every failed attempt).
   if (!args.dryrun && outcome.snapshotWriteFailures > config.SNAPSHOT_WRITE_FAILURE_LIMIT) {
-    throw new Error(
+    throw new DayGateError(
       `${outcome.snapshotWriteFailures} snapshot write failure(s) on ${nextDay.date} (SNAPSHOT_WRITE_FAILURE_LIMIT=${config.SNAPSHOT_WRITE_FAILURE_LIMIT}) — day NOT committed; the queue retry re-runs it`,
     );
   }
+}
+
+/**
+ * commitDay after its gates: the drain (queue mode) or the cursors, then
+ * `completeRun`. Idempotent in queue mode (rows deleted by id, a cursor
+ * never moves back), so the scheduler retries only this when the merge
+ * already wrote.
+ */
+export async function drainCommittedDay(
+  args: Args,
+  sc: ScopeContext,
+  plan: ScopePlan,
+  completeRun?: CompleteRun,
+): Promise<{ bootstrapCompleted: boolean }> {
+  const nextDay = plan.nextDay;
+  if (!nextDay) throw new Error('commitDay: the plan has no day to commit');
 
   // Record the day. NO try/catch — failure must propagate. With only one
   // day per chunk, swallowing here would leave the row reporting
@@ -623,10 +699,13 @@ export async function commitDay(
   let bootstrapCompleted: boolean;
   if (plan.queueMode) {
     const done = await timed('queue_drain', () =>
-      drainDay(
-        plan.sources.map((src) => src.drive as ScopeDrive & { id: string }),
-        nextDay.date,
-        plan.queuedRowIds,
+      withDbConnection(() =>
+        drainDay(
+          plan.sources.map((src) => src.drive as ScopeDrive & { id: string }),
+          nextDay.date,
+          plan.queuedRowIds,
+          { maxWait: config.PERSIST_TX_MAX_WAIT_MS },
+        ),
       ),
     );
     bootstrapCompleted = [...done.values()].every(Boolean);

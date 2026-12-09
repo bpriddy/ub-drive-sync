@@ -410,29 +410,34 @@ export async function drainDay(
   drives: Array<ScopeDrive & { id: string }>,
   day: string,
   rowIds: string[],
+  /** The transaction's wait for a pooled connection (the scheduler's PERSIST_TX_MAX_WAIT_MS). */
+  txOptions: { maxWait?: number | undefined } = {},
 ): Promise<Map<string, boolean>> {
   const now = new Date();
   const done = new Map<string, boolean>();
-  await prisma.$transaction(async (tx) => {
-    await tx.accountDriveBackfillFileList.deleteMany({ where: { id: { in: rowIds } } });
-    for (const drive of drives) {
-      const left = await tx.accountDriveBackfillFileList.count({
-        where: { accountDriveId: drive.id },
-      });
-      const cursor =
-        drive.bootstrapCursor && drive.bootstrapCursor > day ? drive.bootstrapCursor : day;
-      await tx.accountDrive.update({
-        where: { id: drive.id },
-        select: { id: true },
-        data: {
-          bootstrapCursor: dayDate(cursor),
-          lastRunAt: now,
-          ...(left === 0 ? { bootstrapCompletedAt: now, bootstrapFiles: Prisma.JsonNull } : {}),
-        },
-      });
-      done.set(drive.id, left === 0);
-    }
-  });
+  await prisma.$transaction(
+    async (tx) => {
+      await tx.accountDriveBackfillFileList.deleteMany({ where: { id: { in: rowIds } } });
+      for (const drive of drives) {
+        const left = await tx.accountDriveBackfillFileList.count({
+          where: { accountDriveId: drive.id },
+        });
+        const cursor =
+          drive.bootstrapCursor && drive.bootstrapCursor > day ? drive.bootstrapCursor : day;
+        await tx.accountDrive.update({
+          where: { id: drive.id },
+          select: { id: true },
+          data: {
+            bootstrapCursor: dayDate(cursor),
+            lastRunAt: now,
+            ...(left === 0 ? { bootstrapCompletedAt: now, bootstrapFiles: Prisma.JsonNull } : {}),
+          },
+        });
+        done.set(drive.id, left === 0);
+      }
+    },
+    txOptions.maxWait === undefined ? {} : { maxWait: txOptions.maxWait },
+  );
   for (const drive of drives) {
     const cursor =
       drive.bootstrapCursor && drive.bootstrapCursor > day ? drive.bootstrapCursor : day;

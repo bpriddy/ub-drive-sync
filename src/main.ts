@@ -60,9 +60,8 @@ import {
   continuePausedSync,
   startFullSync,
 } from './drive/runner';
-import { processBackfillQueue } from './drive/backfill-queue';
+import { enqueueForwardRuns, processBackfillQueue } from './drive/backfill-queue';
 import { runScheduler } from './sched/run-scheduler';
-import { DRIVE_SYNC_SYSTEM_STAFF_ID } from './drive/heal';
 import { parseSeedEditStatsArgs, seedEditStats } from './forward/seed';
 import { parseRefreshSnapshotsArgs, refreshFileSnapshots } from './drive/snapshot-refresh';
 import { runCampaignMerge } from './drive/campaign-merge';
@@ -467,34 +466,7 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
       // before.
       const eligible = await forwardEligibleScopes();
 
-      let enqueued = 0;
-      let skippedInFlight = 0;
-      for (const sc of eligible) {
-        const inFlight = await prisma.driveSyncRun.findFirst({
-          where: {
-            accountId: sc.accountId,
-            officeId: sc.officeId,
-            mode: 'forward',
-            status: { in: ['pending', 'running'] },
-          },
-          select: { id: true },
-        });
-        if (inFlight) {
-          skippedInFlight += 1;
-          continue;
-        }
-        await prisma.driveSyncRun.create({
-          data: {
-            accountId: sc.accountId,
-            officeId: sc.officeId,
-            mode: 'forward',
-            requestedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-            allRemaining: false,
-            logSummary: 'scheduled forward-all enqueue',
-          },
-        });
-        enqueued += 1;
-      }
+      const { enqueued, skippedInFlight } = await enqueueForwardRuns(eligible);
 
       const drain = await processBackfillQueue();
       return {
