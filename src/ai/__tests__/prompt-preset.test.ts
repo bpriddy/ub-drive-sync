@@ -19,7 +19,7 @@ vi.mock('../../logger', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { runPreset } from '../prompt-preset.service';
+import { parseLlmJson, runPreset } from '../prompt-preset.service';
 
 const run = (extra: { thinkingLevel?: 'LOW' | 'HIGH' } = {}) =>
   runPreset({ key: 'drive.file_extraction.v1', variables: { name: 'x' }, ...extra });
@@ -81,5 +81,25 @@ describe('runPreset capture', () => {
         result: { text: '{}', finishReason: null, usage: null },
       }),
     );
+  });
+});
+
+describe('parseLlmJson', () => {
+  it('parses fenced JSON after chatter', () => {
+    expect(parseLlmJson('Here it is:\n```json\n{"a": 1}\n```')).toEqual({ a: 1 });
+  });
+
+  it('accepts raw newlines, tabs and other control characters inside strings', () => {
+    const raw = '{\n  "text": "line one\nline two\tcol",\n  "x": "bell\u0007"\n}';
+    expect(parseLlmJson(raw)).toEqual({ text: 'line one\nline two\tcol', x: 'bell\u0007' });
+  });
+
+  it('leaves escaped quotes and backslashes alone while escaping', () => {
+    const raw = '{"t": "say \\"hi\\"\nC:\\\\dir"}';
+    expect(parseLlmJson(raw)).toEqual({ t: 'say "hi"\nC:\\dir' });
+  });
+
+  it('still throws on JSON that is broken for another reason', () => {
+    expect(() => parseLlmJson('{"a": 1,,}')).toThrow(SyntaxError);
   });
 });

@@ -97,6 +97,8 @@ export async function runPreset(
  * Parse a JSON response from the LLM, tolerant of:
  *   - Leading/trailing markdown fences (```json ... ```)
  *   - Leading "Here is the JSON:" chatter
+ *   - Raw control characters (a literal newline or tab) inside a string,
+ *     which JSON forbids and Gemini sometimes emits when quoting a file
  */
 export function parseLlmJson<T = unknown>(raw: string): T {
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
@@ -104,5 +106,39 @@ export function parseLlmJson<T = unknown>(raw: string): T {
   if (!candidate) throw new Error('[prompt-preset] empty LLM response');
   const firstBrace = candidate.search(/[[{]/);
   const sliced = firstBrace >= 0 ? candidate.slice(firstBrace) : candidate;
-  return JSON.parse(sliced) as T;
+  try {
+    return JSON.parse(sliced) as T;
+  } catch (err) {
+    const escaped = escapeControlCharsInStrings(sliced);
+    if (escaped === sliced) throw err;
+    return JSON.parse(escaped) as T;
+  }
+}
+
+const CONTROL_ESCAPES: Record<string, string> = {
+  '\n': '\\n',
+  '\r': '\\r',
+  '\t': '\\t',
+  '\b': '\\b',
+  '\f': '\\f',
+};
+
+/** Escape control characters that sit inside JSON string literals; the rest is untouched. */
+function escapeControlCharsInStrings(text: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      else if (ch < ' ') {
+        out += CONTROL_ESCAPES[ch] ?? `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+        continue;
+      }
+    } else if (ch === '"') inString = true;
+    out += ch;
+  }
+  return out;
 }
