@@ -62,33 +62,52 @@ export function fileDate(f: TraversedFile, ctx: DatingContext): string | null {
   );
 }
 
+/** What dated a file: its modifiedTime, a fallback (photo, created, drive), or nothing. */
+export type DatedBy = 'modified' | 'fallback' | 'undated';
+
+/** Files per DatedBy, for the listing's "Dates:" log line. */
+export type DatingTally = Record<DatedBy, number>;
+
 /**
- * Group files by their date's day (fileDate), oldest first. Only days with a
- * file are returned. A file with no real date at all, the drive's start
- * included, is put on DATE_FLOOR's day: the oldest, so any dated file
- * outranks it.
+ * A file's day (YYYY-MM-DD) by fileDate, and what dated it. A file with no
+ * real date at all, the drive's start included, is put on DATE_FLOOR's day:
+ * the oldest, so any dated file outranks it. groupFilesByDate and the queue's
+ * page writer (queue.ts) both date by this, so they agree file for file.
  */
+export function fileDay(f: TraversedFile, ctx: DatingContext): { day: string; by: DatedBy } {
+  const date = fileDate(f, ctx);
+  const by: DatedBy = !date
+    ? 'undated'
+    : date === realDate(f.modifiedTime, ctx.listedAt)
+      ? 'modified'
+      : 'fallback';
+  return { day: (date ?? DATE_FLOOR).slice(0, 10), by };
+}
+
+/** Log the tally, only when some file was not dated by its modifiedTime. */
+export function logDating(t: DatingTally): void {
+  if (t.fallback + t.undated > 0) {
+    log(
+      `  Dates: ${t.modified} by modifiedTime, ${t.fallback} by photo, created or drive date` +
+        (t.undated > 0
+          ? `, ${t.undated} with no real date (put on ${DATE_FLOOR.slice(0, 10)})`
+          : ''),
+    );
+  }
+}
+
+/** Group files by their day (fileDay), oldest first. Only days with a file are returned. */
 export function groupFilesByDate(files: TraversedFile[], ctx: DatingContext): DayBucket[] {
   const byDate = new Map<string, TraversedFile[]>();
-  let fromModified = 0;
-  let fallback = 0;
-  let undated = 0;
+  const tally: DatingTally = { modified: 0, fallback: 0, undated: 0 };
   for (const f of files) {
-    const date = fileDate(f, ctx);
-    if (!date) undated++;
-    else if (date === realDate(f.modifiedTime, ctx.listedAt)) fromModified++;
-    else fallback++;
-    const day = (date ?? DATE_FLOOR).slice(0, 10);
+    const { day, by } = fileDay(f, ctx);
+    tally[by]++;
     const bucket = byDate.get(day);
     if (bucket) bucket.push(f);
     else byDate.set(day, [f]);
   }
-  if (fallback + undated > 0) {
-    log(
-      `  Dates: ${fromModified} by modifiedTime, ${fallback} by photo, created or drive date` +
-        (undated > 0 ? `, ${undated} with no real date (put on ${DATE_FLOOR.slice(0, 10)})` : ''),
-    );
-  }
+  logDating(tally);
   return Array.from(byDate.entries())
     .map(([date, files]) => ({ date, files }))
     .sort((a, b) => a.date.localeCompare(b.date));
