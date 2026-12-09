@@ -61,10 +61,10 @@ vi.mock('../../prisma', () => {
       $transaction: async (cb: (tx: unknown) => unknown) =>
         cb({
           driveSyncRun,
-          // The claim's SELECT: due pending rows of the mode, oldest first,
-          // skipping a scope that has a running row.
+          // The claim's SELECT: due pending rows of the modes, oldest first,
+          // skipping a scope that has a running row of any mode.
           $queryRaw: async (_strings: TemplateStringsArray, ...values: unknown[]) => {
-            const mode = values[0];
+            const modes = values[0] as string[];
             const limit = values.find((v) => typeof v === 'number') as number;
             const running = new Set(
               db.rows
@@ -75,7 +75,7 @@ vi.mock('../../prisma', () => {
               .filter(
                 (r) =>
                   r.status === 'pending' &&
-                  r.mode === mode &&
+                  modes.includes(r.mode) &&
                   !r['day'] &&
                   !running.has(`${r.accountId}:${r.officeId}`),
               )
@@ -88,8 +88,6 @@ vi.mock('../../prisma', () => {
   };
 });
 vi.mock('../../config', () => ({ config: {} }));
-vi.mock('../../forward/run', () => ({ runForward: vi.fn() }));
-vi.mock('../../backfill', () => ({ runBackfill: vi.fn() }));
 
 import {
   ClaimHeartbeat,
@@ -130,24 +128,39 @@ describe('claimPendingRequests', () => {
     addRow({ id: 'a2', accountId: 'acc-1', requestedAt: new Date('2026-12-03T00:00:00Z') });
     addRow({ id: 'f', accountId: 'acc-3', mode: 'forward' });
 
-    const claimed = await claimPendingRequests({ mode: 'bootstrap', limit: 10 });
+    const claimed = await claimPendingRequests({ modes: ['bootstrap'], limit: 10 });
 
     expect(claimed.map((c) => c.id)).toEqual(['a', 'b']);
     expect(db.rows.find((r) => r.id === 'a')).toMatchObject({ status: 'running', attempts: 1 });
-    // The scope's later row waits; forward rows are not the scheduler's.
+    // The scope's later row waits; a mode not asked for is left alone.
     expect(db.rows.find((r) => r.id === 'a2')!.status).toBe('pending');
     expect(db.rows.find((r) => r.id === 'f')!.status).toBe('pending');
+  });
+
+  it('claims both modes in one batch, oldest first', async () => {
+    addRow({ id: 'b', accountId: 'acc-2', requestedAt: new Date('2026-12-02T00:00:00Z') });
+    addRow({
+      id: 'f',
+      accountId: 'acc-3',
+      mode: 'forward',
+      requestedAt: new Date('2026-12-01T00:00:00Z'),
+    });
+    const claimed = await claimPendingRequests({ modes: ['bootstrap', 'forward'], limit: 10 });
+    expect(claimed.map((c) => [c.id, c.mode])).toEqual([
+      ['f', 'forward'],
+      ['b', 'bootstrap'],
+    ]);
   });
 
   it('claims nothing for a scope that already has a running row', async () => {
     addRow({ id: 'run', status: 'running' });
     addRow({ id: 'p' });
-    expect(await claimPendingRequests({ mode: 'bootstrap', limit: 5 })).toEqual([]);
+    expect(await claimPendingRequests({ modes: ['bootstrap'], limit: 5 })).toEqual([]);
   });
 
   it('a limit below one claims nothing', async () => {
     addRow({ id: 'p' });
-    expect(await claimPendingRequests({ mode: 'bootstrap', limit: 0 })).toEqual([]);
+    expect(await claimPendingRequests({ modes: ['bootstrap'], limit: 0 })).toEqual([]);
     expect(db.rows[0]!.status).toBe('pending');
   });
 });
@@ -178,7 +191,7 @@ describe('ClaimHeartbeat', () => {
 describe('a scope held for its whole life (D54 review 1)', () => {
   it('while its request row runs, no second request of the scope is claimed, between days too', async () => {
     addRow({ id: 'a', requestedAt: new Date('2026-11-30T00:00:00Z') });
-    const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 5 });
+    const [req] = await claimPendingRequests({ modes: ['bootstrap'], limit: 5 });
     // Someone clicks Backfill again for the same scope.
     addRow({ id: 'again', requestedAt: new Date('2026-12-05T00:00:00Z') });
     // Day one: its row is created, then completed.
@@ -187,13 +200,53 @@ describe('a scope held for its whole life (D54 review 1)', () => {
       await completeDayRun(day1, { day: '2024-03-02', filesProcessed: 1, captureLog: ['x'] }),
     ).toBe(true);
     // Between two days: the request row still holds the scope.
-    expect(await claimPendingRequests({ mode: 'bootstrap', limit: 5 })).toEqual([]);
+    expect(await claimPendingRequests({ modes: ['bootstrap'], limit: 5 })).toEqual([]);
     expect(db.rows.find((r) => r.id === 'a')!.status).toBe('running');
   });
 
   it('a day row, even one reclaimed to pending, is never claimed as a request', async () => {
     addRow({ id: 'day', day: new Date('2024-03-02T00:00:00Z') });
-    expect(await claimPendingRequests({ mode: 'bootstrap', limit: 5 })).toEqual([]);
+    expect(await claimPendingRequests({ modes: ['bootstrap'], limit: 5 })).toEqual([]);
+  });
+});
+
+describe("a scope's forward window and its backfill never run at once (D54 E)", () => {
+  const both = ['bootstrap', 'forward'];
+
+  it('with both pending, only the older is claimed; the other waits for it', async () => {
+    addRow({ id: 'bf', mode: 'bootstrap', requestedAt: new Date('2026-12-01T00:00:00Z') });
+    addRow({ id: 'fw', mode: 'forward', requestedAt: new Date('2026-12-02T00:00:00Z') });
+
+    expect((await claimPendingRequests({ modes: both, limit: 5 })).map((c) => c.id)).toEqual([
+      'bf',
+    ]);
+    // While the backfill request runs, its scope's forward request is not claimed.
+    expect(await claimPendingRequests({ modes: both, limit: 5 })).toEqual([]);
+    expect(db.rows.find((r) => r.id === 'fw')!.status).toBe('pending');
+
+    // Once it completes, the forward request is free to claim.
+    expect(await completeDayRun('bf', { day: null, filesProcessed: 0, captureLog: [] })).toBe(true);
+    expect((await claimPendingRequests({ modes: both, limit: 5 })).map((c) => c.id)).toEqual([
+      'fw',
+    ]);
+  });
+
+  it('a running forward window holds its scope against a backfill request', async () => {
+    addRow({ id: 'fw', mode: 'forward', status: 'running' });
+    addRow({ id: 'bf', mode: 'bootstrap' });
+    addRow({ id: 'other', accountId: 'acc-2', mode: 'bootstrap' });
+    expect((await claimPendingRequests({ modes: both, limit: 5 })).map((c) => c.id)).toEqual([
+      'other',
+    ]);
+    expect(db.rows.find((r) => r.id === 'bf')!.status).toBe('pending');
+  });
+
+  it("another office's scope of the account is not held", async () => {
+    addRow({ id: 'fw', mode: 'forward', status: 'running' });
+    addRow({ id: 'bf-office', mode: 'bootstrap', officeId: 'office-1' });
+    expect((await claimPendingRequests({ modes: both, limit: 5 })).map((c) => c.id)).toEqual([
+      'bf-office',
+    ]);
   });
 });
 
@@ -201,7 +254,7 @@ describe('handBackScope (D54 review 2, 3, 6)', () => {
   it('one transaction: request pending at its place, open day failed, drained day completed', async () => {
     const at = new Date('2026-11-30T00:00:00Z');
     addRow({ id: 'a', requestedAt: at });
-    const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+    const [req] = await claimPendingRequests({ modes: ['bootstrap'], limit: 1 });
     const open = await createDayRun(req!, '2024-03-03');
     const drained = await createDayRun(req!, '2024-03-02');
 
@@ -223,14 +276,14 @@ describe('handBackScope (D54 review 2, 3, 6)', () => {
     expect(db.rows.filter((r) => r.status === 'pending')).toHaveLength(1);
     // Claimable again, first in line.
     addRow({ id: 'later', accountId: 'acc-2', requestedAt: new Date('2026-12-05T00:00:00Z') });
-    expect((await claimPendingRequests({ mode: 'bootstrap', limit: 1 })).map((c) => c.id)).toEqual([
-      'a',
-    ]);
+    expect(
+      (await claimPendingRequests({ modes: ['bootstrap'], limit: 1 })).map((c) => c.id),
+    ).toEqual(['a']);
   });
 
   it('is idempotent: a second hand-back changes nothing and adds no row', async () => {
     addRow({ id: 'a' });
-    const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+    const [req] = await claimPendingRequests({ modes: ['bootstrap'], limit: 1 });
     await handBackScope(req!, { why: 'released' });
     const before = db.rows.length;
     expect(await handBackScope(req!, { why: 'released again' })).toBe(false);
@@ -252,7 +305,7 @@ describe('day rows are only finished while running (D54 review 5)', () => {
 
   it('a day row keeps the day it was created with', async () => {
     addRow({ id: 'a' });
-    const [req] = await claimPendingRequests({ mode: 'bootstrap', limit: 1 });
+    const [req] = await claimPendingRequests({ modes: ['bootstrap'], limit: 1 });
     const dayId = await createDayRun(req!, '2024-03-02');
     expect(db.rows.find((r) => r.id === dayId)).toMatchObject({
       status: 'running',

@@ -12,15 +12,18 @@
  *   cron                     → alias for run-full-sync
  *   notify                   → notifyReviewers   (on-demand email fan-out)
  *   sweep-expired            → sweepExpiredProposals (cron target)
- *   backfill-pending         → runScheduler for the bootstrap requests
- *                                (D54: one long-lived execution, the same
- *                                as `scheduler`), then processBackfillQueue
- *                                for the forward requests (the Activity
- *                                window, PROPOSE for review)
+ *   forward-all              → enqueueForwardRuns for every scope past its
+ *                                backfill, then runScheduler (Cloud
+ *                                Scheduler's forward tick; gub-admin's
+ *                                Run now)
+ *   backfill-pending         → runScheduler (gub-admin's per-account
+ *                                Backfill / Sync button, which queued a
+ *                                bootstrap or forward row): the same as
+ *                                `scheduler`
  *   scheduler                → runScheduler (D54: one long-lived execution
- *                                             claims every pending backfill
- *                                             request and runs each scope's
- *                                             queue through the scheduler;
+ *                                             claims every pending request,
+ *                                             backfill and forward, and runs
+ *                                             them through the scheduler;
  *                                             trial controls from SCHED_* env,
  *                                             see docs/drive-sync.md)
  *   seed-edit-stats          → seedEditStats (one-shot ~1y historical
@@ -58,7 +61,7 @@ import {
   continuePausedSync,
   startFullSync,
 } from './drive/runner';
-import { enqueueForwardRuns, processBackfillQueue } from './drive/backfill-queue';
+import { enqueueForwardRuns } from './drive/backfill-queue';
 import { runScheduler, type SchedulerRunSummary } from './sched/run-scheduler';
 import { parseSeedEditStatsArgs, seedEditStats } from './forward/seed';
 import { parseRefreshSnapshotsArgs, refreshFileSnapshots } from './drive/snapshot-refresh';
@@ -407,59 +410,38 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
       return result as unknown as Record<string, unknown>;
     }
 
-    case 'backfill-pending': {
-      // gub-admin's Backfill button (D54). The forward requests drain first
-      // (each is quick; the scheduler can run for hours), then the bootstrap
-      // requests run on the scheduler, until forward sync moves onto it too
-      // (item E). A SIGTERM stops both: no new forward claim, and the
-      // scheduler hands its idle scopes back. No reapStaleSyncs(): that is
-      // for the legacy poll/runner sync-runs; the queue reclaims its own.
-      return withStopSignal(async (signal) => {
-        const drain = await processBackfillQueue({ shouldStop: () => signal.aborted });
-        const scheduler = signal.aborted ? null : await runSchedulerMode(signal);
-        return { drain, scheduler } as unknown as Record<string, unknown>;
-      });
-    }
-
+    case 'backfill-pending':
     case 'scheduler': {
+      // gub-admin's per-account Backfill / Sync button (it queued a
+      // `bootstrap` or a `forward` row), and the scheduler mode (D54): one
+      // scheduler claims every pending request, backfill and forward. A
+      // SIGTERM stops it: no new work, and its idle scopes go back to
+      // pending. No reapStaleSyncs(): that is for the legacy poll/runner
+      // sync-runs; the queue reclaims its own.
       return withStopSignal(
         async (signal) => (await runSchedulerMode(signal)) as unknown as Record<string, unknown>,
       );
     }
 
     case 'forward-all': {
-      // Scheduled forward-sync-v2 driver. Replaces the legacy `mode=poll`
-      // path for the daily scheduler tick (see terraform/drive_poll.tf).
-      //
-      // Two steps in one execution:
-      //   1. Enqueue a `mode=forward` driveSyncRun for every account that
-      //      has finished bootstrap. Skip accounts that already have a
-      //      pending or running forward row — otherwise a slow prior
-      //      forward run would collect a duplicate every scheduler tick.
-      //   2. Drain via processBackfillQueue(), which is the same code
-      //      path a Backfill-button click uses. Reuses heartbeat, stale-
-      //      reclaim, per-row retry, error surfaces — no new engine
-      //      logic.
-      //
-      // requestedBy = DRIVE_SYNC_SYSTEM_STAFF_ID (the seeded system staff
-      // row) so the audit trail reads "scheduled system enqueue", not an
-      // operator's identity — same pattern the auto-continuation chain
-      // in backfill-queue already uses.
-      // One forward run per scope (D48): an account's office, or its global
-      // drives, once every drive of the scope has finished its bootstrap. An
-      // account not yet moved to account_drives is one global scope, as
-      // before.
+      // Cloud Scheduler's forward tick and gub-admin's Run now (forward-sync
+      // v2; see terraform/drive_poll.tf). Enqueue a `forward` request for every scope
+      // past its backfill (D48: an account's office, or its global drives; an
+      // account not yet moved to account_drives is one global scope), then
+      // run the scheduler, which runs each window as one day of its scope.
+      // A scope that already has a pending forward request (the unique index,
+      // gcp-universal-backend#368) or a running one is skipped as already
+      // queued. Another execution's scheduler, when one holds the lock,
+      // picks the new requests up. requestedBy is the system staff, so the
+      // audit trail reads "scheduled system enqueue", not an operator.
       const eligible = await forwardEligibleScopes();
-
       const { enqueued, skippedInFlight } = await enqueueForwardRuns(eligible);
-
-      const drain = await processBackfillQueue();
-      return {
+      return withStopSignal(async (signal) => ({
         eligibleScopes: eligible.length,
         enqueued,
         skippedInFlight,
-        drain,
-      } as unknown as Record<string, unknown>;
+        scheduler: await runSchedulerMode(signal),
+      }));
     }
 
     case 'merge-campaign-dupes': {
@@ -543,9 +525,10 @@ async function withStopSignal<T>(fn: (signal: AbortSignal) => Promise<T>): Promi
 }
 
 /**
- * The backfill on the scheduler (D54, ub-drive-sync#115). Cloud Run passes
- * only the mode, so the trial's controls are env vars. `signal` stops it: no
- * new work, and every idle scope goes back to pending at its place in line.
+ * The scheduler (D54, ub-drive-sync#115): backfill and forward requests.
+ * Cloud Run passes only the mode, so the trial's controls are env vars.
+ * `signal` stops it: no new work, and every idle scope goes back to pending
+ * at its place in line.
  * Only one runs at a time (instance-lock.ts); another execution skips it.
  */
 function runSchedulerMode(signal: AbortSignal): Promise<SchedulerRunSummary> {

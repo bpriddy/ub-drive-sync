@@ -1,7 +1,11 @@
 /**
- * The `scheduler` mode (D54, ub-drive-sync#115): one long-lived execution
- * that claims every pending backfill request and runs each scope's queue
- * through the scheduler (core.ts), many scopes at once.
+ * The scheduler (D54, ub-drive-sync#115): one long-lived execution that
+ * claims every pending request, backfill (`bootstrap`) and `forward` alike,
+ * and runs them through the scheduler (core.ts), many scopes at once. A
+ * backfill request runs its scope's queue (D53) day by day
+ * (BackfillScopeSource); a forward request runs its Activity window as one
+ * day (ForwardScopeSource). Run by the `scheduler`, `backfill-pending` and
+ * `forward-all` modes (main.ts).
  *
  * Wiring:
  *   - the Scheduler, with SchedMetrics observing it and every limit on one
@@ -12,9 +16,12 @@
  *   - the Drive limiter's in-flight cap following limits().driveAimd.
  *
  * Claims: while it has room for more open scopes it claims pending requests
- * (claimPendingRequests), one ScopeSource each. A claimed scope first lists
- * the drives that have no queue yet (at most `listingConcurrency` scopes at
- * once), outside the scheduler's one-at-a-time day opening, then joins the
+ * of both modes (claimPendingRequests), oldest first, one per scope, never a
+ * scope with a running row: a scope's forward window and its backfill never
+ * run at once. Each claimed request first prepares outside the scheduler's
+ * one-at-a-time day opening: a backfill lists the drives that have no queue
+ * yet (at most `listingConcurrency` scopes at once), a forward request reads
+ * its Activity window and the changed files' metadata. Then it joins the
  * scheduler. Every row held is in one batched heartbeat. With nothing
  * claimed and nothing running for `idleExitMs` it exits.
  *
@@ -41,12 +48,36 @@ import {
   type ScopeFilter,
 } from '../drive/backfill-queue';
 import { BackfillScopeSource, type BackfillScopeSourceOptions } from '../backfill/scope-source';
+import { ForwardScopeSource } from '../forward/scope-source';
 import { CapacityCounter } from '../limits/counter';
 import { Scheduler, type RunResult } from './core';
 import { SchedMetrics } from './metrics';
 import { ReservingProbe, type GatePacer } from './probe';
-import type { ResourceName } from './types';
+import type { ResourceName, ScopeSource } from './types';
 import { tryAcquireSchedulerLock, type SchedulerLock } from './instance-lock';
+
+/** The modes the scheduler claims. */
+export const SCHEDULED_MODES = ['bootstrap', 'forward'] as const;
+
+/** A claimed request's ScopeSource, as the runner drives it (backfill or forward). */
+export interface ClaimedScope extends ScopeSource {
+  readonly request: ClaimedRequest;
+  /** How the scope ended; 'running' until it does. */
+  readonly end: string;
+  readonly daysMerged: number;
+  readonly daysFailed: number;
+  readonly lastError: string | null;
+  /** The rows it holds `running`: heartbeated while held. */
+  readonly liveRunIds: string[];
+  /** A task of the scope is running: never hand it back under that task. */
+  readonly busy: boolean;
+  /** Before the scope joins the scheduler; rejects once the request has failed. */
+  prepare(): Promise<void>;
+  /** Back to pending at its place in line (one pending row). */
+  handBack(why: string): Promise<boolean>;
+  /** Retry completing rows whose work is done. */
+  flushUndone(): Promise<void>;
+}
 
 /** What the runner calls outside itself; the tests replace them. */
 export interface RunSchedulerDeps {
@@ -54,7 +85,8 @@ export interface RunSchedulerDeps {
   resolveFilter: typeof resolveScopeFilter;
   reclaim: typeof reclaimStaleClaims;
   heartbeat: (liveIds: () => string[]) => { start(): void; stop(): void };
-  makeSource: (req: ClaimedRequest, o: BackfillScopeSourceOptions) => BackfillScopeSource;
+  /** A forward request's source, or a backfill's (`o` holds the trial limits). */
+  makeSource: (req: ClaimedRequest, o: BackfillScopeSourceOptions) => ClaimedScope;
   driveLimiter: () => DriveRateLimiter;
   pacers: Record<'docs' | 'slides' | 'sheets', GatePacer>;
   limits: () => Limits;
@@ -71,7 +103,14 @@ const DEFAULT_DEPS: RunSchedulerDeps = {
   resolveFilter: resolveScopeFilter,
   reclaim: reclaimStaleClaims,
   heartbeat: (liveIds) => new ClaimHeartbeat(liveIds),
-  makeSource: (req, o) => new BackfillScopeSource(req, o),
+  makeSource: (req, o) =>
+    req.mode === 'forward'
+      ? new ForwardScopeSource(req, {
+          beginRead: o.beginRead,
+          maxDayAttempts: o.maxDayAttempts,
+          retryBaseMs: o.retryBaseMs,
+        })
+      : new BackfillScopeSource(req, o),
   driveLimiter: driveLimiterInstance,
   pacers: workspacePacers,
   limits,
@@ -82,8 +121,9 @@ const DEFAULT_DEPS: RunSchedulerDeps = {
 };
 
 export interface RunSchedulerOptions {
-  /** account_drive or account ids (SCHED_SCOPE_FILTER): only their scopes are claimed. */
+  /** account_drive or account ids (SCHED_SCOPE_FILTER): only their scopes are claimed, both modes. */
   scopeFilter?: readonly string[] | undefined;
+  /** Backfill trial limits (forward requests run their one window regardless). */
   maxDays?: number | undefined;
   stopAfterFullDays?: number | undefined;
   fullDayMinFiles?: number;
@@ -94,7 +134,7 @@ export interface RunSchedulerOptions {
   /** How often the metrics are ticked. */
   tickEveryMs?: number;
   maxOpenScopes?: number;
-  /** Scopes listing their drives' first queue at once. */
+  /** Backfill scopes listing their drives' first queue at once (forward windows don't wait on it). */
   listingConcurrency?: number;
   /** On a stop, how long to wait for running tasks before handing scopes back. */
   stopGraceMs?: number;
@@ -241,7 +281,7 @@ async function runLocked(
   );
 
   /** Scopes claimed and not yet settled: listing, or in the scheduler. */
-  const sources: BackfillScopeSource[] = [];
+  const sources: ClaimedScope[] = [];
   /** What finished scopes leave behind: only their summary (memory stays flat). */
   const finished: ScopeSummary[] = [];
   /** Rows not to claim again in this process (ours, and those handed back). */
@@ -251,8 +291,10 @@ async function runLocked(
   let leftRunning = 0;
   let daysMerged = 0;
   let daysFailed = 0;
-  /** Listings in flight: the loop doesn't exit idle under them. */
+  /** Prepares in flight (listings, forward windows): the loop doesn't exit idle under them. */
   let listing = 0;
+  /** The same, as promises: a stop gives them the grace too. */
+  const preparing = new Set<Promise<void>>();
 
   const heartbeat = d.heartbeat(() => sources.flatMap((s) => s.liveRunIds));
   const ticker = setInterval(() => metrics.tick(), o.tickEveryMs ?? DEFAULT_TICK_EVERY_MS);
@@ -267,7 +309,7 @@ async function runLocked(
   o.signal?.addEventListener('abort', onAbort);
   if (o.signal?.aborted) stopping = true;
 
-  const summarize = (s: BackfillScopeSource, end: string): ScopeSummary => ({
+  const summarize = (s: ClaimedScope, end: string): ScopeSummary => ({
     scope: s.scope,
     requestId: s.request.id,
     end,
@@ -278,14 +320,14 @@ async function runLocked(
   });
 
   /** Drop a settled scope, keeping only its summary. */
-  const retire = (s: BackfillScopeSource, end: string): void => {
+  const retire = (s: ClaimedScope, end: string): void => {
     const i = sources.indexOf(s);
     if (i >= 0) sources.splice(i, 1);
     finished.push(summarize(s, end));
   };
 
   /** Hand an idle scope back (one transaction; one pending row). */
-  const handBack = async (s: BackfillScopeSource, why: string): Promise<boolean> => {
+  const handBack = async (s: ClaimedScope, why: string): Promise<boolean> => {
     try {
       if (await s.handBack(why)) released++;
       return true;
@@ -329,16 +371,21 @@ async function runLocked(
     });
   };
 
-  /** List a claimed scope's new drives (bounded), then hand it to the scheduler. */
-  const admit = (s: BackfillScopeSource): void => {
+  /**
+   * Prepare a claimed scope (a backfill's new drives' listing, bounded; a
+   * forward request's window), then hand it to the scheduler.
+   */
+  const admit = (s: ClaimedScope): void => {
     listing++;
-    void listings
-      .acquire()
+    const slot: Promise<() => void> =
+      s.request.mode === 'forward' ? Promise.resolve(() => undefined) : listings.acquire();
+    const p: Promise<void> = slot
       .then(async (release) => {
         try {
           if (stopping) return;
           await s.prepare();
-          if (stopping) return;
+          // Stopping, or nothing to run (a forward scope with nothing to sync).
+          if (stopping || s.end !== 'running') return;
           scheduler.addScope(s);
           if (!runP) startRun();
         } catch {
@@ -349,8 +396,10 @@ async function runLocked(
       })
       .finally(() => {
         listing--;
+        preparing.delete(p);
         wake?.();
       });
+    preparing.add(p);
   };
 
   let filter: ScopeFilter | null = null;
@@ -373,7 +422,7 @@ async function runLocked(
           lastReclaim = d.now();
         }
         const claimed = await d.claim({
-          mode: 'bootstrap',
+          modes: SCHEDULED_MODES,
           limit: room,
           excludeIds: [...excluded],
           filter,
@@ -389,7 +438,7 @@ async function runLocked(
           });
           sources.push(s);
           log(
-            `[sched.run] claimed ${req.id} (${s.scope}, requested ${req.requestedAt.toISOString()})`,
+            `[sched.run] claimed ${req.mode} ${req.id} (${s.scope}, requested ${req.requestedAt.toISOString()})`,
           );
           admit(s);
         }
@@ -405,10 +454,10 @@ async function runLocked(
     }
   } finally {
     o.signal?.removeEventListener('abort', onAbort);
-    // No new work; the tasks running get the grace to settle (a merge that
-    // completes in it hands back cleanly after it).
-    if (runP) {
-      const settled = scheduler.stop().then(() => runP);
+    // No new work; the tasks running and the prepares in flight get the grace
+    // to settle (a merge that completes in it hands back cleanly after it).
+    if (runP || preparing.size > 0) {
+      const settled = Promise.all([runP ? scheduler.stop().then(() => runP) : null, ...preparing]);
       await Promise.race([settled, d.sleep(o.stopGraceMs ?? DEFAULT_STOP_GRACE_MS)]);
     }
     await settleEnded();
