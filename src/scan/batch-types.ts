@@ -63,6 +63,17 @@ export interface EntityCtx {
   reviewerStaffId: string | null;
 }
 
+/**
+ * Where a NON-interpreted observation came from. An observation without an
+ * origin came from the per-file interpret path (a file whose content was
+ * extracted and read). The others are synthetic, from names and metadata:
+ *   - 'asset_folder' — the binaries-only folder pass (folder path + file names)
+ *   - 'restricted'   — a first sighting of a file the bot can't read
+ * Only interpreted-file evidence can create a NEW campaign (owner ruling,
+ * 2026-12-09): see the creation gate in processBatch.
+ */
+export type SyntheticObservationOrigin = 'asset_folder' | 'restricted';
+
 export interface CampaignBucket {
   campaignName: string;
   /**
@@ -81,7 +92,11 @@ export interface CampaignBucket {
    *   - 'phantom' → dedup by case-insensitive name+accountId
    */
   bucketSource: 'folder' | 'phantom';
-  observations: Array<{ observation: CampaignObservation; sourceFileId: string }>;
+  observations: Array<{
+    observation: CampaignObservation;
+    sourceFileId: string;
+    origin?: SyntheticObservationOrigin;
+  }>;
   fileIds: Set<string>;
 }
 
