@@ -67,6 +67,8 @@ import {
 import { runDistillation, persistTarget, type ValidatedChange } from './persist';
 import { loadPendingNoteTexts, proposeTarget } from './propose';
 import { hasNewCandidateMarker, stripNewCandidateMarker } from './note-marker';
+import { fileProfile, recordedOnly } from './file-profile';
+import type { FileProfile } from '../sched/types';
 
 import type {
   BatchOutcome,
@@ -148,10 +150,70 @@ export interface ProcessBatchOptions {
   driveSyncRunId: string | null;
 }
 
+/**
+ * One day's batch, opened for a scheduler (D54, ub-drive-sync#115): its files
+ * are read one task each, in any order and at any concurrency, then the day
+ * merges once. processBatch is this with its own pool; both compute the same.
+ */
+export interface DayBatch {
+  readonly size: number;
+  /** What reading file `i` needs, from its metadata (and the content gate's lookup). */
+  profile(i: number): FileProfile;
+  /**
+   * Read file `i` and hand its outcome to the ordered accept chain, which
+   * applies outcomes in file-index order whatever order the reads finish in.
+   * Resolves once file `i` is read; it does not wait for earlier files.
+   */
+  readFile(i: number): Promise<void>;
+  /**
+   * After every readFile has settled: wait for the accept chain, then the
+   * asset pass and stage 3. Rejects when called earlier, twice, or after a
+   * read failed (its outcome never reached the chain).
+   */
+  merge(): Promise<BatchOutcome>;
+}
+
 export async function processBatch(
   batch: TraversedFile[],
   opts: ProcessBatchOptions,
 ): Promise<BatchOutcome> {
+  const { concurrency } = opts;
+  const day = await openDayBatch(batch, opts);
+
+  // Pool driver: N workers pull files by index; readFile hands each outcome
+  // to the day's ordered accept chain, so every shared-state mutation happens
+  // in the same order as a serial run.
+  if (concurrency > 1 && batch.length > 1) {
+    log(
+      `  (pool: ${Math.min(concurrency, batch.length)} workers within this day's batch — days stay serial)`,
+    );
+  }
+  let nextIssue = 0;
+  const workerLoop = async (): Promise<void> => {
+    while (true) {
+      const i = nextIssue++;
+      if (i >= batch.length) return;
+      await day.readFile(i);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.max(1, Math.min(concurrency, batch.length || 1)) }, () =>
+      workerLoop(),
+    ),
+  );
+  return day.merge();
+}
+
+/**
+ * Everything processBatch does before its first file (the content gate's
+ * lookup, the idea context, the restricted worklist), returning the day's
+ * reads and merge to be scheduled separately. Log, timing and usage still go
+ * to the process-wide sinks.
+ */
+export async function openDayBatch(
+  batch: TraversedFile[],
+  opts: Omit<ProcessBatchOptions, 'concurrency'>,
+): Promise<DayBatch> {
   const {
     ctx,
     attributor,
@@ -161,7 +223,6 @@ export async function processBatch(
     familyByCampaignId,
     application,
     editedAt,
-    concurrency,
     driveSyncRunId,
   } = opts;
   // Dossier auto-apply is 'apply' only; infrastructure + automatic-ratchet
@@ -408,15 +469,18 @@ export async function processBatch(
     };
   }
 
-  async function runFileWorker(file: TraversedFile): Promise<WorkerOutcome> {
-    const attribution = resolveAttribution(file);
+  /**
+   * Why the gate skips `file` before reading anything, or null when it is
+   * read. Shared by runFileWorker and DayBatch.profile, so a profile never
+   * disagrees with the read.
+   */
+  function skipBeforeRead(
+    file: TraversedFile,
+    attribution: EntityAttribution,
+  ): 'trashed' | 'unchanged' | null {
     // Forward runs fetch each changed file by id, and files.get also returns
     // a file in the trash; the listings exclude trashed files in their query.
-    if (config.SKIP_UNCHANGED_CONTENT === 'on' && file.trashed === true) {
-      return { file, attribution, kind: 'skip', skipReason: TRASHED_SKIP_REASON };
-    }
-    const zone = contentZone(attribution);
-    const ideasOn = ideaCtx !== null;
+    if (config.SKIP_UNCHANGED_CONTENT === 'on' && file.trashed === true) return 'trashed';
     const prior = priorHashes?.get(file.id);
     // A file on the restricted worklist is never skipped before the download:
     // the read is the probe that resolves its row. After the read it may still
@@ -424,8 +488,23 @@ export async function processBatch(
     if (
       prior !== undefined &&
       !restrictedRowIds.has(file.id) &&
-      prior === binaryContentHash(file, zone, ideasOn)
+      prior === binaryContentHash(file, contentZone(attribution), ideaCtx !== null)
     ) {
+      return 'unchanged';
+    }
+    return null;
+  }
+
+  async function runFileWorker(file: TraversedFile): Promise<WorkerOutcome> {
+    const attribution = resolveAttribution(file);
+    const early = skipBeforeRead(file, attribution);
+    if (early === 'trashed') {
+      return { file, attribution, kind: 'skip', skipReason: TRASHED_SKIP_REASON };
+    }
+    const zone = contentZone(attribution);
+    const ideasOn = ideaCtx !== null;
+    const prior = priorHashes?.get(file.id);
+    if (early === 'unchanged') {
       return {
         file,
         attribution,
@@ -920,16 +999,11 @@ export async function processBatch(
     }
   }
 
-  // Pool driver: N workers pull files by index; results are applied
-  // strictly in file-index order through a serialized promise chain, so
-  // every shared-state mutation happens in the same order as a serial run.
-  if (concurrency > 1 && batch.length > 1) {
-    log(
-      `  (pool: ${Math.min(concurrency, batch.length)} workers within this day's batch — days stay serial)`,
-    );
-  }
+  // Ordered accept chain: outcomes land by file index as reads finish, and
+  // are applied strictly in file-index order through a serialized promise
+  // chain, so every shared-state mutation happens in the same order as a
+  // serial run.
   const outcomes: Array<WorkerOutcome | undefined> = new Array(batch.length);
-  let nextIssue = 0;
   let nextApply = 0;
   let applyChain: Promise<void> = Promise.resolve();
   const enqueueDrain = (): Promise<void> => {
@@ -944,930 +1018,966 @@ export async function processBatch(
     });
     return applyChain;
   };
-  const workerLoop = async (): Promise<void> => {
-    while (true) {
-      const i = nextIssue++;
-      if (i >= batch.length) return;
-      outcomes[i] = await runFileWorker(batch[i]!);
-      void enqueueDrain();
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.max(1, Math.min(concurrency, batch.length || 1)) }, () =>
-      workerLoop(),
-    ),
-  );
-  await enqueueDrain();
 
-  // ── Binaries-only folders → asset observations ─────────────────────────
-  // One name-only LLM call per folder whose every file skipped extraction
-  // on mime. The model judges whether it's a meaningful asset collection
-  // (Fonts, Logos, Brand Assets…) and emits the location fact + any asset
-  // facts the names establish; non-collections return empty. Routing is
-  // deterministic from the folder's attribution — campaign zone to the
-  // campaign's bucket, account zone to the account bucket.
-  let assetFoldersChecked = 0;
-  let assetFolderObs = 0;
-  for (const [folderKey, bf] of binaryOnlyFolders) {
-    if (foldersWithText.has(folderKey)) continue;
-    assetFoldersChecked++;
+  const started: boolean[] = new Array<boolean>(batch.length).fill(false);
+  let readsSettled = 0;
+  let readsFailed = 0;
+  let mergeStarted = false;
+
+  async function readFile(i: number): Promise<void> {
+    if (!Number.isInteger(i) || i < 0 || i >= batch.length) {
+      throw new Error(`readFile(${i}): no such file (the day has ${batch.length})`);
+    }
+    if (started[i]) throw new Error(`readFile(${i}): already read`);
+    if (mergeStarted) throw new Error(`readFile(${i}): the day is already merging`);
+    started[i] = true;
     try {
-      const res = await timed('interpret_asset_folder', () =>
-        interpretAssetFolder({
-          accountName: ctx.accountName,
-          campaignName:
-            bf.attribution.ownerType === 'campaign' ? bf.attribution.campaignName : null,
-          folderPath: bf.folderPath,
-          fileNames: bf.fileNames,
-        }),
-      );
-      if (res.observations.length === 0) continue;
-      log(
-        `    ◈ ${bf.folderPath}  (${bf.fileNames.length} binaries) → ${res.observations.length} asset obs  [${res.driver}]`,
-      );
-      for (const obs of res.observations) {
-        pushRoutedObs(obs, bf.firstFileId, bf.attribution);
-        assetFolderObs++;
-      }
+      outcomes[i] = await runFileWorker(batch[i]!);
     } catch (err) {
-      log(`    ✗ asset-folder interpret failed for ${bf.folderPath}: ${summarizeError(err)}`);
-      // Not a file error (the files themselves skipped on mime), but the
-      // folder's asset observations are lost the same way — count only the
-      // transient class toward the re-run gate.
-      if (isTransientFailure(err)) transientFileErrors++;
+      readsFailed++;
+      throw err;
+    } finally {
+      readsSettled++;
     }
+    void enqueueDrain();
   }
 
-  // Materialize campaign-bucket list for the outcome + summary printing.
-  const campaignBucketsList: CampaignBucket[] = Array.from(campaignBuckets.values()).sort(
-    (a, b) => b.observations.length - a.observations.length,
-  );
-  const campaignObsTotal =
-    campaignBucketsList.reduce((sum, b) => sum + b.observations.length, 0) +
-    legacyCampaignBucket.length;
+  function profile(i: number): FileProfile {
+    const file = batch[i];
+    if (!file) throw new Error(`profile(${i}): no such file (the day has ${batch.length})`);
+    // Skipped before any read by the gate (trashed, or unchanged by Drive's
+    // marker): only recorded.
+    if (skipBeforeRead(file, resolveAttribution(file)) !== null) return recordedOnly();
+    return fileProfile(file);
+  }
 
-  log(
-    `  → Extracted OK: ${filesExtracted}  Skipped: ${filesSkipped}  Errored: ${filesErrored}  Restricted: ${filesRestricted}  Zero obs: ${filesZeroObs}`,
-  );
-  if (priorHashes !== null || filesTrashed > 0) {
-    log(
-      `  ⏭ Unchanged content: ${filesUnchanged} (${filesUnchangedBeforeDownload} before download) — interpret and idea extraction skipped  Trashed: ${filesTrashed}`,
-    );
-  }
-  if (priorHashes !== null) {
-    // The line the $0 post-deploy checks count (one per gated batch).
-    logger.info(
-      {
-        accountId: ctx.accountId,
-        filesAttempted: batch.length,
-        filesUnchanged,
-        filesUnchangedBeforeDownload,
-        filesTrashed,
-        priorHashes: priorHashes.size,
-      },
-      '[scan.content-gate] batch',
-    );
-  }
-  if (transientFileErrors > 0) {
-    log(
-      `  ⚠ ${transientFileErrors} transient error(s) (rate limit / 5xx / timeout / connection) — a re-run of this batch can recover their observations`,
-    );
-  }
-  if (filesRestricted > 0) {
-    log(
-      `  ⛔ ${filesRestricted} restricted file(s) on the worklist — re-probed each scan; fix sharing or mark Ignore in gub-admin`,
-    );
-  }
-  if (filesRestored > 0) {
-    log(`  🔓 ${filesRestored} previously restricted file(s) restored this scan`);
-  }
-  if (snapshotWriteFailures > 0) {
-    log(
-      `  ⚠ ${snapshotWriteFailures} drive_file_snapshots write(s) failed — see the [drive.snapshot] WARN lines; over SNAPSHOT_WRITE_FAILURE_LIMIT the run fails and re-runs`,
-    );
-  }
-  log('');
-
-  // ── Per-entity observation breakdown ───────────────────────────────────
-  log('  ── Observation buckets ──');
-  log(`    Account "${ctx.accountName}"  ·  ${accountBucket.length} obs`);
-  if (attributor) {
-    for (const b of campaignBucketsList) {
-      const tag =
-        b.campaignStatus === 'existing'
-          ? 'existing'
-          : b.bucketSource === 'phantom'
-            ? 'NEW (phantom — no folder)'
-            : 'NEW candidate';
-      log(
-        `    Campaign "${b.campaignName}"  (${tag})  ·  ${b.observations.length} obs across ${b.fileIds.size} file(s)`,
+  async function merge(): Promise<BatchOutcome> {
+    if (mergeStarted) throw new Error('merge(): the day is already merging');
+    if (readsSettled < batch.length) {
+      throw new Error(
+        `merge(): ${batch.length - readsSettled} of ${batch.length} file(s) not read yet`,
       );
     }
-    if (campaignBucketsList.length === 0) {
-      log('    (no campaign-attributed files in this batch)');
+    if (readsFailed > 0) {
+      throw new Error(`merge(): ${readsFailed} file read(s) failed — the day can't merge`);
     }
-    if (accountLevelFiles > 0) {
-      log(
-        `    Account-level files: ${accountLevelFiles}  ·  untagged campaign obs discarded: ${campaignObsDiscarded}`,
-      );
-    }
-    if (fuzzyMatchedObs > 0) {
-      log(`    Fuzzy-matched obs (typo-corrected): ${fuzzyMatchedObs}`);
-    }
-  }
+    mergeStarted = true;
+    await enqueueDrain();
 
-  for (const pb of pieceBuckets.values()) {
-    log(
-      `    Piece "${pb.pieceName}" (campaign "${pb.campaignName}")  ·  ${pb.observations.length} obs`,
-    );
-  }
-  if (foreignObsDropped > 0) {
-    log(
-      `    ⚠ ${foreignObsDropped} foreign-campaign obs dropped (misfiled content — the campaign zone is locked)`,
-    );
-  }
-  if (unknownCampaignToAccount > 0) {
-    log(
-      `    ↑ ${unknownCampaignToAccount} unknown-campaign obs converted to account observations (no phantoms)`,
-    );
-  }
-  if (assetFoldersChecked > 0) {
-    log(
-      `    ◈ Binaries-only folders: ${assetFoldersChecked} checked → ${assetFolderObs} asset obs`,
-    );
-  }
-  if (ideaCtx && ideaCtx.stats.deckFiles > 0) {
-    const i = ideaCtx.stats;
-    log(
-      `    Ideas: ${i.deckFiles} deck file(s) → ${i.ideasCreated} created, ${i.ideasUpdated} updated, ${i.ideasUnchanged} unchanged${i.ideaErrors > 0 ? `, ${i.ideaErrors} error(s)` : ''}${infraWrites ? '' : ' (dryrun — not persisted)'}`,
-    );
-  }
-  if (legacyCampaignBucket.length > 0 && !attributor) {
-    // Campaign scan: report the single bucket plainly.
-    log(`    Campaign "${ctx.campaignName ?? ctx.name}"  ·  ${legacyCampaignBucket.length} obs`);
-  }
-  log('');
-
-  // ── Stage 3: per-entity distill + synthesize ───────────────────────────
-  //
-  // For each entity that has a non-empty observation bucket: distill its
-  // observations (skipped for NEW candidates — there's no DB row to attach
-  // proposals to; that path lives in proposeNewEntity), then synthesize
-  // its status_markdown.
-  //
-  // For account scans: account + each campaign bucket from Stage 2.
-  // For campaign scans: just the scanned campaign (legacy single bucket).
-  //
-  // Each per-entity LLM call is small (operates on the bucket digest, not
-  // file content), so N entities = N cheap calls, not N expensive
-  // re-extractions. The file-extraction work above ran ONCE per file.
-
-  interface Target {
-    entityType: 'account' | 'campaign' | 'piece';
-    entityName: string;
-    entityStatus: 'account' | 'existing' | 'new' | 'piece';
-    /** For piece targets: the owning campaign (absorb-up destination). */
-    pieceCampaignId?: string | null;
-    pieceCampaignName?: string | null;
-    entityId: string | null; // null for new candidates; otherwise account or campaign id
-    /** Campaign-root folder id. Set for both existing + new candidate targets. */
-    campaignFolderId: string | null;
-    /** Deterministic breadcrumb for the folder (see PersistTarget). */
-    campaignFolderPath: string | null;
-    accountState: AccountCurrentState;
-    campaignState: CampaignCurrentState | null;
-    /** Prior persisted status_markdown (general) — merge base for general tier. */
-    priorStatusMarkdown: string | null;
-    /** Prior persisted status_sensitive_markdown — merge base for sensitive tier. */
-    priorSensitiveMarkdown: string | null;
-    observations: Array<
-      | { observation: AccountObservation; sourceFileId: string }
-      | { observation: CampaignObservation; sourceFileId: string }
-    >;
-    fileIds: Set<string>;
-  }
-
-  const targets: Target[] = [];
-
-  if (accountBucket.length > 0) {
-    targets.push({
-      entityType: 'account',
-      entityName: ctx.accountName,
-      entityStatus: 'account',
-      entityId: ctx.type === 'account' ? ctx.id : null,
-      campaignFolderId: null,
-      campaignFolderPath: null,
-      accountState: ctx.accountState,
-      campaignState: null,
-      priorStatusMarkdown: ctx.statusMarkdown,
-      priorSensitiveMarkdown: ctx.statusSensitiveMarkdown,
-      observations: accountBucket,
-      fileIds: new Set(accountBucket.map((o) => o.sourceFileId)),
-    });
-  }
-
-  if (attributor) {
-    // Account scan with structure → per-campaign targets. Load full DB
-    // rows for existing campaigns so distillation has the right current
-    // state (no-op detection + writable-field comparison). Also pulls
-    // their prior status_markdown so the merge-on-subsequent-scans path
-    // can layer today's bullets on top of yesterday's.
-    const existingIds = campaignBucketsList
-      .filter(
-        (b): b is CampaignBucket & { matchedCampaignId: string } =>
-          b.campaignStatus === 'existing' && !!b.matchedCampaignId,
-      )
-      .map((b) => b.matchedCampaignId);
-
-    const existingRows =
-      existingIds.length > 0
-        ? await prisma.campaign.findMany({ where: { id: { in: existingIds } } })
-        : [];
-    // The scope's record of each campaign (D48): the office's, or the
-    // campaign's own for the global scope.
-    const records = await readCampaignRecords(existingRows, ctx.officeId);
-    const stateByCampaignId = new Map<string, CampaignCurrentState>(
-      [...records].map(([id, r]) => [id, r.state]),
-    );
-    const statusMdByCampaignId = new Map<string, string | null>(
-      [...records].map(([id, r]) => [id, r.statusMarkdown]),
-    );
-    const sensitiveMdByCampaignId = new Map<string, string | null>(
-      [...records].map(([id, r]) => [id, r.statusSensitiveMarkdown]),
-    );
-
-    for (const bucket of campaignBucketsList) {
-      if (bucket.observations.length === 0) continue;
-      const campaignState =
-        bucket.matchedCampaignId && stateByCampaignId.has(bucket.matchedCampaignId)
-          ? stateByCampaignId.get(bucket.matchedCampaignId)!
-          : EMPTY_CAMPAIGN_STATE;
-      const priorStatusMarkdown =
-        bucket.matchedCampaignId && statusMdByCampaignId.has(bucket.matchedCampaignId)
-          ? (statusMdByCampaignId.get(bucket.matchedCampaignId) ?? null)
-          : null;
-      const priorSensitiveMarkdown =
-        bucket.matchedCampaignId && sensitiveMdByCampaignId.has(bucket.matchedCampaignId)
-          ? (sensitiveMdByCampaignId.get(bucket.matchedCampaignId) ?? null)
-          : null;
-      targets.push({
-        entityType: 'campaign',
-        entityName: bucket.campaignName,
-        entityStatus: bucket.campaignStatus,
-        entityId: bucket.matchedCampaignId,
-        campaignFolderId: bucket.campaignFolderId,
-        campaignFolderPath:
-          bucket.campaignFolderId !== null
-            ? (folderPathById?.get(bucket.campaignFolderId) ?? null)
-            : null,
-        accountState: ctx.accountState,
-        campaignState,
-        priorStatusMarkdown,
-        priorSensitiveMarkdown,
-        observations: bucket.observations,
-        fileIds: bucket.fileIds,
-      });
-    }
-  } else if (legacyCampaignBucket.length > 0) {
-    // Campaign scan: one target, the scanned campaign.
-    targets.push({
-      entityType: 'campaign',
-      entityName: ctx.campaignName ?? ctx.name,
-      entityStatus: 'existing',
-      entityId: ctx.id,
-      campaignFolderId: ctx.folderId,
-      campaignFolderPath: null,
-      accountState: ctx.accountState,
-      campaignState: ctx.campaignState ?? EMPTY_CAMPAIGN_STATE,
-      priorStatusMarkdown: ctx.statusMarkdown,
-      priorSensitiveMarkdown: ctx.statusSensitiveMarkdown,
-      observations: legacyCampaignBucket,
-      fileIds: new Set(legacyCampaignBucket.map((o) => o.sourceFileId)),
-    });
-  }
-
-  // Piece targets — one per piece bucket with observations. Pieces are
-  // markdown-only synthesis targets: no writable fields, no distillation,
-  // prior markdown from the campaign_pieces row.
-  const pieceBucketsList = Array.from(pieceBuckets.values());
-  if (pieceBucketsList.length > 0) {
-    const pieceRowsForTargets = await prisma.campaignPiece.findMany({
-      where: { id: { in: pieceBucketsList.map((b) => b.pieceId) } },
-      select: { id: true, statusMarkdown: true, statusSensitiveMarkdown: true },
-    });
-    const pieceRowById = new Map(pieceRowsForTargets.map((r) => [r.id, r]));
-    for (const pb of pieceBucketsList) {
-      if (pb.observations.length === 0) continue;
-      const row = pieceRowById.get(pb.pieceId);
-      targets.push({
-        entityType: 'piece',
-        entityName: pb.pieceName,
-        entityStatus: 'piece',
-        entityId: pb.pieceId,
-        campaignFolderId: pb.pieceFolderId,
-        campaignFolderPath: null,
-        pieceCampaignId: pb.campaignId,
-        pieceCampaignName: pb.campaignName,
-        accountState: ctx.accountState,
-        campaignState: null,
-        priorStatusMarkdown: row?.statusMarkdown ?? null,
-        priorSensitiveMarkdown: row?.statusSensitiveMarkdown ?? null,
-        observations: pb.observations,
-        fileIds: pb.fileIds,
-      });
-    }
-  }
-
-  const synthesized: EntitySynthesisResult[] = [];
-
-  if (targets.length === 0) {
-    log('  (no entities with observations — nothing to distill or synthesize)');
-  } else {
-    log(
-      `  Distill + synthesize ${targets.length} entit${targets.length === 1 ? 'y' : 'ies'}…  (concurrency=${config.SYNTH_CONCURRENCY})`,
-    );
-
-    // Per-entity work is fully independent: each entity owns its own
-    // status_markdown row (one per account, one per campaign), no two
-    // workers touch the same row, and reads/writes don't cross. Worker
-    // pool with bounded concurrency (config.SYNTH_CONCURRENCY, default 8)
-    // — see helper + config docstrings for rate-limit + DB-pool sizing.
-    //
-    // Log lines from the worker body are buffered locally and flushed
-    // as a single contiguous block when the worker finishes its entity.
-    // JS is single-threaded at await boundaries, so the for-loop flush
-    // can't be preempted by another worker — each entity's block is
-    // atomic in the output, even though entity order may not match
-    // input order.
-
-    // Facts already captured for a target: stored status bullets (both
-    // tiers, Context + surviving Transient) plus note items already
-    // awaiting review. Fed to distillation on the propose path so a
-    // re-observed fact never reaches the reviewer a second time.
-    //
-    // Expired transient bullets are pruned first, same as synthesis does
-    // (D23) — a bullet whose time has passed no longer states a current
-    // fact, so re-observing it IS news.
-    //
-    // ── Partitioning the shared account card ─────────────────────────────
-    // New candidates have no DB row, so their items ride the ACCOUNT card
-    // alongside the account's own — several distinct pending rows under one
-    // key, told apart only by the candidate marker. Both directions matter:
-    // an account target must not be handed a candidate's facts (they're
-    // about a campaign that doesn't exist yet), and a candidate must not be
-    // handed a sibling's. Without the partition the result would even depend
-    // on worker scheduling — targets run 8-wide and the propose write happens
-    // inside them, so siblings read this card while others are writing it.
-    const collectKnownFacts = async (
-      target: Target,
-      distillEntityType: 'account' | 'campaign',
-    ): Promise<string[]> => {
-      // ── New candidate: no row, so no doc and no target-keyed pending ────
-      // Its own prior items are on the account card. Keep the ones bearing
-      // THIS candidate's marker and strip it, so distillation compares fact
-      // against fact rather than fact against fact-with-a-location-tag.
-      //
-      // Only works from the second scan onward — the first scan is what
-      // creates the items to compare against. True of every target, but for
-      // candidates it's the whole mechanism: there's no status doc to fall
-      // back on.
-      if (!target.entityId) {
-        const accountPending = await loadPendingNoteTexts({
-          entityType: 'account',
-          accountId: ctx.accountId,
-          campaignId: null,
-          officeId: ctx.officeId,
-        });
-        return Array.from(
-          new Set(
-            accountPending
-              .map((text) => stripNewCandidateMarker(text, target.entityName))
-              .filter((text): text is string => text !== null),
-          ),
-        );
-      }
-
-      const bulletsFrom = (stored: string | null): string[] => {
-        if (!stored) return [];
-        const sections = [
-          extractContextSection(stored),
-          pruneExpiredTransientBullets(extractTransientSection(stored), editedAt),
-        ];
-        return sections
-          .filter((body): body is string => !!body)
-          .flatMap((body) => body.split('\n'))
-          .map((line) => line.trim().replace(/^-\s*/, '').trim())
-          .filter((line) => line.length > 0);
-      };
-
-      // Same (accountId, campaignId) resolution proposeTarget uses to
-      // write the row — the lookup has to match where the notes land.
-      const pendingRaw = await loadPendingNoteTexts({
-        entityType: distillEntityType,
-        accountId: distillEntityType === 'account' ? target.entityId : ctx.accountId,
-        campaignId: distillEntityType === 'campaign' ? target.entityId : null,
-        officeId: ctx.officeId,
-      });
-      // The other half of the partition: an account's pending set includes
-      // every candidate's marked items, which are about campaigns that don't
-      // exist yet. They must not suppress an account-level observation.
-      const pending =
-        distillEntityType === 'account'
-          ? pendingRaw.filter((text) => !hasNewCandidateMarker(text))
-          : pendingRaw;
-
-      return Array.from(
-        new Set([
-          ...bulletsFrom(target.priorStatusMarkdown),
-          ...bulletsFrom(target.priorSensitiveMarkdown),
-          ...pending,
-        ]),
-      );
-    };
-
-    const synthesizeTarget = async (target: Target): Promise<EntitySynthesisResult> => {
-      const lineBuffer: string[] = [];
-      const wlog = (line = ''): void => {
-        lineBuffer.push(line);
-      };
-
-      wlog('');
-      const statusTag =
-        target.entityStatus === 'account'
-          ? 'account'
-          : target.entityStatus === 'existing'
-            ? 'existing campaign'
-            : target.entityStatus === 'piece'
-              ? `piece of "${target.pieceCampaignName ?? '?'}"`
-              : 'NEW campaign candidate';
-      wlog(
-        `  • ${statusTag}: "${target.entityName}"  ·  ${target.observations.length} obs / ${target.fileIds.size} file(s)`,
-      );
-
-      // ── Distill (uniform across all entity kinds) ──────────────────────
-      // Every target — account, existing campaign, new candidate — runs the
-      // same distillation prompt, and we apply the resulting field_changes
-      // to the target's CurrentState so the synthesized at-a-glance bullets
-      // reflect current values + this scan's updates layered on top.
-      //
-      // NO PROPOSALS, BY DESIGN: the engine writes entity columns and
-      // *_changes rows directly with system-staff attribution (see
-      // persistTarget). distillAndEmit/proposeNewEntity are the v1
-      // review-gated pipeline's writers, not this engine's.
-      let distillResult: EntitySynthesisResult['distillResult'] = null;
-      const validatedChanges: ValidatedChange[] = [];
-      let distilledNotes: Array<{ text: string; source_file_ids: string[]; confidence: number }> =
-        [];
-      let candidates: CandidateInsight[] = [];
-      // A failed distill is a stage-3 failure: on the propose path the
-      // observations reach review ONLY through distillation, so carrying on
-      // would advance the cursor past them. Nothing for this target is
-      // proposed or applied; the driver's gate re-runs the window/day.
-      let distillFailed = false;
-      if (target.entityType === 'piece') {
-        // Pieces are markdown-only: no writable fields → nothing to distill.
-        // Observations flow straight into synthesis below.
-        wlog('      (piece — markdown-only; distillation skipped)');
-      } else
-        try {
-          // Captured OUTSIDE the closure: property narrowing ('piece' excluded
-          // by the guard above) doesn't propagate into callbacks.
-          const distillEntityType: 'account' | 'campaign' =
-            target.entityType === 'account' ? 'account' : 'campaign';
-          const baseState =
-            target.entityType === 'account'
-              ? target.accountState
-              : (target.campaignState ?? EMPTY_CAMPAIGN_STATE);
-          // ── Already-on-record set (propose path only) ─────────────────
-          // Review sits between distillation and synthesis on the propose
-          // path, so the synthesis merge — which is what normally drops a
-          // re-observed fact (status-synthesis "Merge operations (D25)"
-          // rule A) — no longer runs before a human is asked. Hand the
-          // recorded facts to distillation instead, so a restatement never
-          // becomes a card. Two sources: the entity's stored bullets, and
-          // note items already awaiting a decision.
-          //
-          // Deliberately empty on the apply/dryrun paths: synthesis runs in
-          // the same pass there and already handles this, and backfill
-          // output stays byte-faithful for the dryrun tool.
-          const knownFacts =
-            application === 'propose'
-              ? await timed('known-facts', () => collectKnownFacts(target, distillEntityType))
-              : [];
-          if (knownFacts.length > 0) {
-            wlog(`      already on record: ${knownFacts.length} fact(s) — restatements suppressed`);
-          }
-
-          const dry = await timed('distill', () =>
-            runDistillation(distillEntityType, target.observations, baseState, knownFacts),
-          );
-          distilledNotes = dry.notes.map((n) => ({
-            text: n.text,
-            source_file_ids: n.source_file_ids,
-            confidence: n.confidence,
-          }));
-          distillResult = {
-            proposalsCreated: dry.field_changes.length,
-            notesWritten: dry.notes.length,
-            ambiguousWritten: 0,
-            driver: dry.driver,
-          };
-
-          // D2 (#38): assemble candidate insights from the distilled output.
-          // Pure reshaping — scope comes off the Target the attributor built;
-          // no extra LLM call, nothing persisted (D4) or embedded (D3).
-          candidates = toCandidateInsights({ ...target, accountId: ctx.accountId }, dry, wlog);
-          if (candidates.length > 0) {
-            wlog(`      candidates: ${candidates.length} insight candidate(s) (in-memory — D2)`);
-          }
-
-          // Validate every proposed field, drop no-ops + invalids. Same
-          // gates production review uses on approve — backfill mirrors
-          // them so auto-applied state matches what a reviewer-approved
-          // sync would produce.
-          const writeSpecs =
-            target.entityType === 'account'
-              ? (ACCOUNT_FIELD_WRITE as Record<string, FieldWriteSpec>)
-              : (CAMPAIGN_FIELD_WRITE as Record<string, FieldWriteSpec>);
-
-          let invalidCount = 0;
-          let noOpCount = 0;
-          for (const fc of dry.field_changes) {
-            const spec = writeSpecs[fc.field];
-            if (!spec) {
-              invalidCount += 1;
-              continue;
-            }
-            const validation = validateProposedValue(
-              target.entityType,
-              fc.field,
-              fc.proposed_value ?? null,
-            );
-            if (!validation.ok) {
-              invalidCount += 1;
-              wlog(`        ⚠ skip "${fc.field}": ${validation.reason}`);
-              continue;
-            }
-            const currentValue =
-              target.entityType === 'account'
-                ? (target.accountState[fc.field as keyof AccountCurrentState] ?? null)
-                : ((target.campaignState ?? EMPTY_CAMPAIGN_STATE)[
-                    fc.field as keyof CampaignCurrentState
-                  ] ?? null);
-            if (isNoOpChange(target.entityType, fc.field, currentValue, validation.value)) {
-              noOpCount += 1;
-              continue;
-            }
-            validatedChanges.push({
-              field: fc.field,
-              spec,
-              validatedValue: validation.value,
-              previousValue: currentValue,
-              proposedValueRaw: fc.proposed_value ?? null,
-              confidence: fc.confidence,
-              reasoning: fc.reasoning ?? null,
-              sourceFileIds: fc.source_file_ids ?? [],
-            });
-          }
-
-          const verb = target.entityStatus === 'new' ? 'would propose' : 'would update';
-          const persistTag = applyToDb
-            ? ''
-            : application === 'propose'
-              ? ' (→ review proposals)'
-              : ' (dryrun — not persisted)';
-          wlog(
-            `      ${verb}: ${validatedChanges.length} field changes${invalidCount > 0 ? ` (${invalidCount} invalid)` : ''}${noOpCount > 0 ? ` (${noOpCount} no-op)` : ''}, ${dry.notes.length} notes  [${dry.driver}]${persistTag}`,
-          );
-
-          // Layer validated proposed values onto the rendering state so
-          // synthesis sees the post-apply at-a-glance.
-          if (target.entityType === 'account') {
-            const populated: AccountCurrentState = { ...target.accountState };
-            for (const vc of validatedChanges) {
-              (populated as Record<string, string | null>)[vc.field] = vc.proposedValueRaw;
-            }
-            target.accountState = populated;
-          } else {
-            const populated: CampaignCurrentState = {
-              ...(target.campaignState ?? EMPTY_CAMPAIGN_STATE),
-            };
-            for (const vc of validatedChanges) {
-              (populated as Record<string, string | null>)[vc.field] = vc.proposedValueRaw;
-            }
-            target.campaignState = populated;
-          }
-
-          for (const vc of validatedChanges) {
-            const val = vc.proposedValueRaw ?? '(null)';
-            wlog(`        · ${vc.field} = ${val}  (${(vc.confidence * 100).toFixed(0)}%)`);
-          }
-        } catch (err) {
-          distillFailed = true;
-          stage3Failures++;
-          wlog(`      distill failed: ${summarizeError(err)}`);
-        }
-
-      if (distillFailed) {
-        wlog(
-          '      ✗ NOT proposed or applied — distill failed; counted as a stage-3 failure so the batch re-runs',
-        );
-        for (const line of lineBuffer) log(line);
-        return {
-          entityType: target.entityType,
-          entityName: target.entityName,
-          entityStatus: target.entityStatus,
-          observationsCount: target.observations.length,
-          filesCount: target.fileIds.size,
-          distillResult,
-          synthesizedMarkdown: '(distill failed — not proposed or synthesized)',
-          synthesizedSensitiveMarkdown: null,
-          synthesisMs: 0,
-          candidates,
-        };
-      }
-
-      // ── Synthesize (dual-output: general + sensitive) ───────────────
-      // ── PROPOSE path (forward): review applies, we don't ─────────────
-      // Field changes + notes validated above become review proposals;
-      // synthesis is deferred to GUB applyDecisions on approval (D7).
-      // Piece targets fall through to normal synthesis — their markdown
-      // is an automatic ratchet (Q5), and their rollup reaches the
-      // campaign's review card via the absorb-up observation.
-      if (application === 'propose' && target.entityType !== 'piece') {
-        try {
-          await timed('propose', () =>
-            proposeTarget({
-              ctx,
-              entityType: target.entityType === 'account' ? 'account' : 'campaign',
-              entityStatus: target.entityStatus === 'piece' ? 'existing' : target.entityStatus,
-              entityId: target.entityId,
-              entityName: target.entityName,
-              validatedChanges,
-              notes: distilledNotes,
-              driveSyncRunId,
-            }),
-          );
-        } catch (err) {
-          stage3Failures++;
-          wlog(`      ✗ propose failed: ${summarizeError(err)}`);
-        }
-        for (const line of lineBuffer) log(line);
-        return {
-          entityType: target.entityType,
-          entityName: target.entityName,
-          entityStatus: target.entityStatus,
-          observationsCount: target.observations.length,
-          filesCount: target.fileIds.size,
-          distillResult,
-          synthesizedMarkdown: '(proposed for review — synthesis at applyDecisions)',
-          synthesizedSensitiveMarkdown: null,
-          synthesisMs: 0,
-          candidates,
-        };
-      }
-
-      const synthStart = Date.now();
-      let synthFailed = false;
-      let synthesizedMarkdown: string;
-      let synthesizedSensitiveMarkdown: string | null = null;
+    // ── Binaries-only folders → asset observations ─────────────────────────
+    // One name-only LLM call per folder whose every file skipped extraction
+    // on mime. The model judges whether it's a meaningful asset collection
+    // (Fonts, Logos, Brand Assets…) and emits the location fact + any asset
+    // facts the names establish; non-collections return empty. Routing is
+    // deterministic from the folder's attribution — campaign zone to the
+    // campaign's bucket, account zone to the account bucket.
+    let assetFoldersChecked = 0;
+    let assetFolderObs = 0;
+    for (const [folderKey, bf] of binaryOnlyFolders) {
+      if (foldersWithText.has(folderKey)) continue;
+      assetFoldersChecked++;
       try {
-        const approvedAdditionalUpdates = target.observations.map((o) => ({
-          text: o.observation.text,
-          source_file_ids: [o.sourceFileId],
-          // No reviewer-set sensitive flag during backfill — LLM classifies
-          // via the rubric in the prompt. Forward sync (when wired) will
-          // populate this from the reviewer's per-item toggle.
-        }));
-        const atAGlanceMap =
-          target.entityType === 'account'
-            ? accountFieldsAsMap(target.accountState)
-            : target.entityType === 'piece'
-              ? { Name: target.entityName, Campaign: target.pieceCampaignName ?? '—' }
-              : campaignFieldsAsMap(target.campaignState ?? EMPTY_CAMPAIGN_STATE);
-        // Per D23: pre-prune expired transient bullets from prior blobs
-        // BEFORE the LLM sees them. asOfDate = the scan day = editedAt.
-        const priorGeneralTransient = pruneExpiredTransientBullets(
-          extractTransientSection(target.priorStatusMarkdown ?? ''),
-          editedAt,
-        );
-        const priorSensitiveTransient = pruneExpiredTransientBullets(
-          extractTransientSection(target.priorSensitiveMarkdown ?? ''),
-          editedAt,
-        );
-
-        const renderedPrompt = renderStatusSynthesisV1Prompt({
-          entityType: target.entityType,
-          entityName: target.entityName,
-          parentContext:
-            target.entityType === 'campaign'
-              ? `account: ${ctx.accountName}`
-              : target.entityType === 'piece'
-                ? `campaign: ${target.pieceCampaignName ?? '?'} · account: ${ctx.accountName}`
-                : null,
-          // Merge per-tier × per-durability against prior bullets (D25 + D23).
-          currentContextBullets: extractContextSection(target.priorStatusMarkdown ?? '') ?? null,
-          currentSensitiveBullets:
-            extractContextSection(target.priorSensitiveMarkdown ?? '') ?? null,
-          currentGeneralTransientBullets: priorGeneralTransient,
-          currentSensitiveTransientBullets: priorSensitiveTransient,
-          scanDay: editedAt,
-          atAGlanceJson: JSON.stringify(atAGlanceMap, null, 2),
-          approvedFieldChangesJson: JSON.stringify([], null, 2),
-          approvedAdditionalUpdatesJson: JSON.stringify(approvedAdditionalUpdates, null, 2),
-        });
-        const res = await timed('synthesis', () =>
-          defaultLlm.complete({
-            model: DEFAULT_GEMINI_MODEL,
-            temperature: 0.2,
-            prompt: renderedPrompt,
-            tag: `backfill.${STATUS_SYNTHESIS_V1_VERSION}`,
+        const res = await timed('interpret_asset_folder', () =>
+          interpretAssetFolder({
+            accountName: ctx.accountName,
+            campaignName:
+              bf.attribution.ownerType === 'campaign' ? bf.attribution.campaignName : null,
+            folderPath: bf.folderPath,
+            fileNames: bf.fileNames,
           }),
         );
-        // Parse the quad-output. If delimiters are missing, the parser
-        // gates the whole response as sensitive — safer than leaking.
-        const parsed = parseQuadContextOutput(res.text);
-        const bullets = renderAtAGlanceBullets({
-          entityType: target.entityType,
-          ...(target.entityType === 'account'
-            ? { accountState: target.accountState }
-            : target.entityType === 'piece'
-              ? {
-                  pieceFields: {
-                    Name: target.entityName,
-                    Campaign: target.pieceCampaignName ?? '—',
-                  },
-                }
-              : { campaignState: target.campaignState ?? EMPTY_CAMPAIGN_STATE }),
-        });
-        synthesizedMarkdown = assembleStatusMarkdown({
-          editedAt,
-          bullets,
-          contextProse: parsed.generalContext,
-          transientProse: parsed.generalTransient,
-        });
-        synthesizedSensitiveMarkdown =
-          parsed.sensitiveContext || parsed.sensitiveTransient
-            ? assembleSensitiveStatusMarkdown({
-                editedAt,
-                contextProse: parsed.sensitiveContext,
-                transientProse: parsed.sensitiveTransient,
-              })
-            : null;
-      } catch (err) {
-        // Placeholder is for the LOG/result display only — it must never
-        // reach the DB: persistTarget writes statusMarkdown unconditionally,
-        // so persisting it would clobber the entity's accumulated dossier
-        // with "(synthesis failed…)", and since the cursor still advances,
-        // the day would never re-run to restore it.
-        synthFailed = true;
-        stage3Failures++;
-        synthesizedMarkdown = `(synthesis failed: ${summarizeError(err)})`;
-      }
-      const synthesisMs = Date.now() - synthStart;
-      wlog(
-        `      synthesized in ${fmtMs(synthesisMs)}${synthesizedSensitiveMarkdown ? ' (general + sensitive)' : ''}`,
-      );
-
-      // ── Apply (unless --dryrun) ─────────────────────────────────────
-      // Pieces persist whenever writes are on (automatic ratchet, Q5);
-      // account/campaign only in 'apply' mode (propose returned above).
-      if (target.entityType === 'piece' ? infraWrites : applyToDb) {
-        if (synthFailed) {
-          wlog(
-            "      ✗ NOT applied — synthesis failed; keeping the entity's prior status_markdown",
-          );
-        } else {
-          try {
-            await timed('db_writes', () =>
-              persistTarget({
-                target,
-                ctx,
-                validatedChanges,
-                synthesizedMarkdown,
-                synthesizedSensitiveMarkdown,
-              }),
-            );
-            wlog('      ✓ applied (system-staff attribution)');
-          } catch (err) {
-            stage3Failures++;
-            wlog(`      apply failed: ${summarizeError(err)}`);
-          }
+        if (res.observations.length === 0) continue;
+        log(
+          `    ◈ ${bf.folderPath}  (${bf.fileNames.length} binaries) → ${res.observations.length} asset obs  [${res.driver}]`,
+        );
+        for (const obs of res.observations) {
+          pushRoutedObs(obs, bf.firstFileId, bf.attribution);
+          assetFolderObs++;
         }
+      } catch (err) {
+        log(`    ✗ asset-folder interpret failed for ${bf.folderPath}: ${summarizeError(err)}`);
+        // Not a file error (the files themselves skipped on mime), but the
+        // folder's asset observations are lost the same way — count only the
+        // transient class toward the re-run gate.
+        if (isTransientFailure(err)) transientFileErrors++;
       }
-
-      // Flush this entity's buffered log lines as one atomic block.
-      // Synchronous calls to log() — no await between them — so another
-      // worker can't interleave its flush in the middle of ours.
-      for (const line of lineBuffer) log(line);
-
-      return {
-        entityType: target.entityType,
-        entityName: target.entityName,
-        entityStatus: target.entityStatus,
-        observationsCount: target.observations.length,
-        filesCount: target.fileIds.size,
-        distillResult,
-        synthesizedMarkdown,
-        synthesizedSensitiveMarkdown,
-        synthesisMs,
-        candidates,
-      };
-    };
-
-    // ── Two-phase walk: pieces FIRST, then account/campaigns ─────────────
-    // A piece's high-level rolls up into its owning campaign's synthesis in
-    // the SAME scan (absorb-up), so pieces must finish before campaigns start.
-    const pieceTargets = targets.filter((t) => t.entityType === 'piece');
-    const mainTargets = targets.filter((t) => t.entityType !== 'piece');
-
-    const pieceResults =
-      pieceTargets.length > 0
-        ? await runWithConcurrency(pieceTargets, config.SYNTH_CONCURRENCY, synthesizeTarget)
-        : [];
-
-    // Absorb-up: one rollup bullet per piece, injected into the owning
-    // campaign target through the SAME channel as any approved bullet — the
-    // campaign synthesis dedupes/supersedes it like everything else. The
-    // stable source id `piece:<id>` keys supersession across re-runs.
-    // When the campaign has no direct obs this scan (piece-only day), a
-    // campaign target is CREATED so the rollup merges into the campaign's
-    // prior markdown NOW — a later scan won't have this piece's synthesis
-    // in hand, so deferring would drop the rollup.
-    for (let i = 0; i < pieceTargets.length; i++) {
-      const pt = pieceTargets[i]!;
-      const pr = pieceResults[i];
-      if (!pr || !pt.pieceCampaignId) continue;
-      const contextLines = (extractContextSection(pr.synthesizedMarkdown) ?? '')
-        .split('\n')
-        .map((l) => l.replace(/^-\s?/, '').trim())
-        .filter(Boolean);
-      const lead = contextLines[0];
-      if (!lead) continue;
-      let campaignTarget = mainTargets.find(
-        (t) => t.entityType === 'campaign' && t.entityId === pt.pieceCampaignId,
-      );
-      if (!campaignTarget) {
-        const row = await prisma.campaign.findUnique({ where: { id: pt.pieceCampaignId } });
-        if (!row) continue;
-        // The scope's record of the campaign (D48).
-        const record = (await readCampaignRecords([row], ctx.officeId)).get(row.id)!;
-        campaignTarget = {
-          entityType: 'campaign',
-          entityName: row.name,
-          entityStatus: 'existing',
-          entityId: row.id,
-          campaignFolderId: row.driveFolderId,
-          campaignFolderPath: null,
-          accountState: ctx.accountState,
-          campaignState: record.state,
-          priorStatusMarkdown: record.statusMarkdown,
-          priorSensitiveMarkdown: record.statusSensitiveMarkdown,
-          observations: [],
-          fileIds: new Set(),
-        };
-        mainTargets.push(campaignTarget);
-      }
-      // Deterministic dedupe: if the campaign's prior markdown already carries
-      // this exact rollup line, don't re-inject — the synthesis LLM does not
-      // reliably collapse identical bullets, and re-runs would stack copies.
-      if (campaignTarget.priorStatusMarkdown?.includes(lead)) {
-        continue;
-      }
-      campaignTarget.observations.push({
-        observation: { text: `Piece "${pt.entityName}": ${lead}` } as CampaignObservation,
-        sourceFileId: `piece:${pt.entityId}`,
-      });
-      log(`  ↑ absorb-up: piece "${pt.entityName}" → campaign "${campaignTarget.entityName}"`);
     }
 
-    const mainResults =
-      mainTargets.length > 0
-        ? await runWithConcurrency(mainTargets, config.SYNTH_CONCURRENCY, synthesizeTarget)
-        : [];
+    // Materialize campaign-bucket list for the outcome + summary printing.
+    const campaignBucketsList: CampaignBucket[] = Array.from(campaignBuckets.values()).sort(
+      (a, b) => b.observations.length - a.observations.length,
+    );
+    const campaignObsTotal =
+      campaignBucketsList.reduce((sum, b) => sum + b.observations.length, 0) +
+      legacyCampaignBucket.length;
 
-    synthesized.push(...pieceResults, ...mainResults);
+    log(
+      `  → Extracted OK: ${filesExtracted}  Skipped: ${filesSkipped}  Errored: ${filesErrored}  Restricted: ${filesRestricted}  Zero obs: ${filesZeroObs}`,
+    );
+    if (priorHashes !== null || filesTrashed > 0) {
+      log(
+        `  ⏭ Unchanged content: ${filesUnchanged} (${filesUnchangedBeforeDownload} before download) — interpret and idea extraction skipped  Trashed: ${filesTrashed}`,
+      );
+    }
+    if (priorHashes !== null) {
+      // The line the $0 post-deploy checks count (one per gated batch).
+      logger.info(
+        {
+          accountId: ctx.accountId,
+          filesAttempted: batch.length,
+          filesUnchanged,
+          filesUnchangedBeforeDownload,
+          filesTrashed,
+          priorHashes: priorHashes.size,
+        },
+        '[scan.content-gate] batch',
+      );
+    }
+    if (transientFileErrors > 0) {
+      log(
+        `  ⚠ ${transientFileErrors} transient error(s) (rate limit / 5xx / timeout / connection) — a re-run of this batch can recover their observations`,
+      );
+    }
+    if (filesRestricted > 0) {
+      log(
+        `  ⛔ ${filesRestricted} restricted file(s) on the worklist — re-probed each scan; fix sharing or mark Ignore in gub-admin`,
+      );
+    }
+    if (filesRestored > 0) {
+      log(`  🔓 ${filesRestored} previously restricted file(s) restored this scan`);
+    }
+    if (snapshotWriteFailures > 0) {
+      log(
+        `  ⚠ ${snapshotWriteFailures} drive_file_snapshots write(s) failed — see the [drive.snapshot] WARN lines; over SNAPSHOT_WRITE_FAILURE_LIMIT the run fails and re-runs`,
+      );
+    }
+    log('');
+
+    // ── Per-entity observation breakdown ───────────────────────────────────
+    log('  ── Observation buckets ──');
+    log(`    Account "${ctx.accountName}"  ·  ${accountBucket.length} obs`);
+    if (attributor) {
+      for (const b of campaignBucketsList) {
+        const tag =
+          b.campaignStatus === 'existing'
+            ? 'existing'
+            : b.bucketSource === 'phantom'
+              ? 'NEW (phantom — no folder)'
+              : 'NEW candidate';
+        log(
+          `    Campaign "${b.campaignName}"  (${tag})  ·  ${b.observations.length} obs across ${b.fileIds.size} file(s)`,
+        );
+      }
+      if (campaignBucketsList.length === 0) {
+        log('    (no campaign-attributed files in this batch)');
+      }
+      if (accountLevelFiles > 0) {
+        log(
+          `    Account-level files: ${accountLevelFiles}  ·  untagged campaign obs discarded: ${campaignObsDiscarded}`,
+        );
+      }
+      if (fuzzyMatchedObs > 0) {
+        log(`    Fuzzy-matched obs (typo-corrected): ${fuzzyMatchedObs}`);
+      }
+    }
+
+    for (const pb of pieceBuckets.values()) {
+      log(
+        `    Piece "${pb.pieceName}" (campaign "${pb.campaignName}")  ·  ${pb.observations.length} obs`,
+      );
+    }
+    if (foreignObsDropped > 0) {
+      log(
+        `    ⚠ ${foreignObsDropped} foreign-campaign obs dropped (misfiled content — the campaign zone is locked)`,
+      );
+    }
+    if (unknownCampaignToAccount > 0) {
+      log(
+        `    ↑ ${unknownCampaignToAccount} unknown-campaign obs converted to account observations (no phantoms)`,
+      );
+    }
+    if (assetFoldersChecked > 0) {
+      log(
+        `    ◈ Binaries-only folders: ${assetFoldersChecked} checked → ${assetFolderObs} asset obs`,
+      );
+    }
+    if (ideaCtx && ideaCtx.stats.deckFiles > 0) {
+      const i = ideaCtx.stats;
+      log(
+        `    Ideas: ${i.deckFiles} deck file(s) → ${i.ideasCreated} created, ${i.ideasUpdated} updated, ${i.ideasUnchanged} unchanged${i.ideaErrors > 0 ? `, ${i.ideaErrors} error(s)` : ''}${infraWrites ? '' : ' (dryrun — not persisted)'}`,
+      );
+    }
+    if (legacyCampaignBucket.length > 0 && !attributor) {
+      // Campaign scan: report the single bucket plainly.
+      log(`    Campaign "${ctx.campaignName ?? ctx.name}"  ·  ${legacyCampaignBucket.length} obs`);
+    }
+    log('');
+
+    // ── Stage 3: per-entity distill + synthesize ───────────────────────────
+    //
+    // For each entity that has a non-empty observation bucket: distill its
+    // observations (skipped for NEW candidates — there's no DB row to attach
+    // proposals to; that path lives in proposeNewEntity), then synthesize
+    // its status_markdown.
+    //
+    // For account scans: account + each campaign bucket from Stage 2.
+    // For campaign scans: just the scanned campaign (legacy single bucket).
+    //
+    // Each per-entity LLM call is small (operates on the bucket digest, not
+    // file content), so N entities = N cheap calls, not N expensive
+    // re-extractions. The file-extraction work above ran ONCE per file.
+
+    interface Target {
+      entityType: 'account' | 'campaign' | 'piece';
+      entityName: string;
+      entityStatus: 'account' | 'existing' | 'new' | 'piece';
+      /** For piece targets: the owning campaign (absorb-up destination). */
+      pieceCampaignId?: string | null;
+      pieceCampaignName?: string | null;
+      entityId: string | null; // null for new candidates; otherwise account or campaign id
+      /** Campaign-root folder id. Set for both existing + new candidate targets. */
+      campaignFolderId: string | null;
+      /** Deterministic breadcrumb for the folder (see PersistTarget). */
+      campaignFolderPath: string | null;
+      accountState: AccountCurrentState;
+      campaignState: CampaignCurrentState | null;
+      /** Prior persisted status_markdown (general) — merge base for general tier. */
+      priorStatusMarkdown: string | null;
+      /** Prior persisted status_sensitive_markdown — merge base for sensitive tier. */
+      priorSensitiveMarkdown: string | null;
+      observations: Array<
+        | { observation: AccountObservation; sourceFileId: string }
+        | { observation: CampaignObservation; sourceFileId: string }
+      >;
+      fileIds: Set<string>;
+    }
+
+    const targets: Target[] = [];
+
+    if (accountBucket.length > 0) {
+      targets.push({
+        entityType: 'account',
+        entityName: ctx.accountName,
+        entityStatus: 'account',
+        entityId: ctx.type === 'account' ? ctx.id : null,
+        campaignFolderId: null,
+        campaignFolderPath: null,
+        accountState: ctx.accountState,
+        campaignState: null,
+        priorStatusMarkdown: ctx.statusMarkdown,
+        priorSensitiveMarkdown: ctx.statusSensitiveMarkdown,
+        observations: accountBucket,
+        fileIds: new Set(accountBucket.map((o) => o.sourceFileId)),
+      });
+    }
+
+    if (attributor) {
+      // Account scan with structure → per-campaign targets. Load full DB
+      // rows for existing campaigns so distillation has the right current
+      // state (no-op detection + writable-field comparison). Also pulls
+      // their prior status_markdown so the merge-on-subsequent-scans path
+      // can layer today's bullets on top of yesterday's.
+      const existingIds = campaignBucketsList
+        .filter(
+          (b): b is CampaignBucket & { matchedCampaignId: string } =>
+            b.campaignStatus === 'existing' && !!b.matchedCampaignId,
+        )
+        .map((b) => b.matchedCampaignId);
+
+      const existingRows =
+        existingIds.length > 0
+          ? await prisma.campaign.findMany({ where: { id: { in: existingIds } } })
+          : [];
+      // The scope's record of each campaign (D48): the office's, or the
+      // campaign's own for the global scope.
+      const records = await readCampaignRecords(existingRows, ctx.officeId);
+      const stateByCampaignId = new Map<string, CampaignCurrentState>(
+        [...records].map(([id, r]) => [id, r.state]),
+      );
+      const statusMdByCampaignId = new Map<string, string | null>(
+        [...records].map(([id, r]) => [id, r.statusMarkdown]),
+      );
+      const sensitiveMdByCampaignId = new Map<string, string | null>(
+        [...records].map(([id, r]) => [id, r.statusSensitiveMarkdown]),
+      );
+
+      for (const bucket of campaignBucketsList) {
+        if (bucket.observations.length === 0) continue;
+        const campaignState =
+          bucket.matchedCampaignId && stateByCampaignId.has(bucket.matchedCampaignId)
+            ? stateByCampaignId.get(bucket.matchedCampaignId)!
+            : EMPTY_CAMPAIGN_STATE;
+        const priorStatusMarkdown =
+          bucket.matchedCampaignId && statusMdByCampaignId.has(bucket.matchedCampaignId)
+            ? (statusMdByCampaignId.get(bucket.matchedCampaignId) ?? null)
+            : null;
+        const priorSensitiveMarkdown =
+          bucket.matchedCampaignId && sensitiveMdByCampaignId.has(bucket.matchedCampaignId)
+            ? (sensitiveMdByCampaignId.get(bucket.matchedCampaignId) ?? null)
+            : null;
+        targets.push({
+          entityType: 'campaign',
+          entityName: bucket.campaignName,
+          entityStatus: bucket.campaignStatus,
+          entityId: bucket.matchedCampaignId,
+          campaignFolderId: bucket.campaignFolderId,
+          campaignFolderPath:
+            bucket.campaignFolderId !== null
+              ? (folderPathById?.get(bucket.campaignFolderId) ?? null)
+              : null,
+          accountState: ctx.accountState,
+          campaignState,
+          priorStatusMarkdown,
+          priorSensitiveMarkdown,
+          observations: bucket.observations,
+          fileIds: bucket.fileIds,
+        });
+      }
+    } else if (legacyCampaignBucket.length > 0) {
+      // Campaign scan: one target, the scanned campaign.
+      targets.push({
+        entityType: 'campaign',
+        entityName: ctx.campaignName ?? ctx.name,
+        entityStatus: 'existing',
+        entityId: ctx.id,
+        campaignFolderId: ctx.folderId,
+        campaignFolderPath: null,
+        accountState: ctx.accountState,
+        campaignState: ctx.campaignState ?? EMPTY_CAMPAIGN_STATE,
+        priorStatusMarkdown: ctx.statusMarkdown,
+        priorSensitiveMarkdown: ctx.statusSensitiveMarkdown,
+        observations: legacyCampaignBucket,
+        fileIds: new Set(legacyCampaignBucket.map((o) => o.sourceFileId)),
+      });
+    }
+
+    // Piece targets — one per piece bucket with observations. Pieces are
+    // markdown-only synthesis targets: no writable fields, no distillation,
+    // prior markdown from the campaign_pieces row.
+    const pieceBucketsList = Array.from(pieceBuckets.values());
+    if (pieceBucketsList.length > 0) {
+      const pieceRowsForTargets = await prisma.campaignPiece.findMany({
+        where: { id: { in: pieceBucketsList.map((b) => b.pieceId) } },
+        select: { id: true, statusMarkdown: true, statusSensitiveMarkdown: true },
+      });
+      const pieceRowById = new Map(pieceRowsForTargets.map((r) => [r.id, r]));
+      for (const pb of pieceBucketsList) {
+        if (pb.observations.length === 0) continue;
+        const row = pieceRowById.get(pb.pieceId);
+        targets.push({
+          entityType: 'piece',
+          entityName: pb.pieceName,
+          entityStatus: 'piece',
+          entityId: pb.pieceId,
+          campaignFolderId: pb.pieceFolderId,
+          campaignFolderPath: null,
+          pieceCampaignId: pb.campaignId,
+          pieceCampaignName: pb.campaignName,
+          accountState: ctx.accountState,
+          campaignState: null,
+          priorStatusMarkdown: row?.statusMarkdown ?? null,
+          priorSensitiveMarkdown: row?.statusSensitiveMarkdown ?? null,
+          observations: pb.observations,
+          fileIds: pb.fileIds,
+        });
+      }
+    }
+
+    const synthesized: EntitySynthesisResult[] = [];
+
+    if (targets.length === 0) {
+      log('  (no entities with observations — nothing to distill or synthesize)');
+    } else {
+      log(
+        `  Distill + synthesize ${targets.length} entit${targets.length === 1 ? 'y' : 'ies'}…  (concurrency=${config.SYNTH_CONCURRENCY})`,
+      );
+
+      // Per-entity work is fully independent: each entity owns its own
+      // status_markdown row (one per account, one per campaign), no two
+      // workers touch the same row, and reads/writes don't cross. Worker
+      // pool with bounded concurrency (config.SYNTH_CONCURRENCY, default 8)
+      // — see helper + config docstrings for rate-limit + DB-pool sizing.
+      //
+      // Log lines from the worker body are buffered locally and flushed
+      // as a single contiguous block when the worker finishes its entity.
+      // JS is single-threaded at await boundaries, so the for-loop flush
+      // can't be preempted by another worker — each entity's block is
+      // atomic in the output, even though entity order may not match
+      // input order.
+
+      // Facts already captured for a target: stored status bullets (both
+      // tiers, Context + surviving Transient) plus note items already
+      // awaiting review. Fed to distillation on the propose path so a
+      // re-observed fact never reaches the reviewer a second time.
+      //
+      // Expired transient bullets are pruned first, same as synthesis does
+      // (D23) — a bullet whose time has passed no longer states a current
+      // fact, so re-observing it IS news.
+      //
+      // ── Partitioning the shared account card ─────────────────────────────
+      // New candidates have no DB row, so their items ride the ACCOUNT card
+      // alongside the account's own — several distinct pending rows under one
+      // key, told apart only by the candidate marker. Both directions matter:
+      // an account target must not be handed a candidate's facts (they're
+      // about a campaign that doesn't exist yet), and a candidate must not be
+      // handed a sibling's. Without the partition the result would even depend
+      // on worker scheduling — targets run 8-wide and the propose write happens
+      // inside them, so siblings read this card while others are writing it.
+      const collectKnownFacts = async (
+        target: Target,
+        distillEntityType: 'account' | 'campaign',
+      ): Promise<string[]> => {
+        // ── New candidate: no row, so no doc and no target-keyed pending ────
+        // Its own prior items are on the account card. Keep the ones bearing
+        // THIS candidate's marker and strip it, so distillation compares fact
+        // against fact rather than fact against fact-with-a-location-tag.
+        //
+        // Only works from the second scan onward — the first scan is what
+        // creates the items to compare against. True of every target, but for
+        // candidates it's the whole mechanism: there's no status doc to fall
+        // back on.
+        if (!target.entityId) {
+          const accountPending = await loadPendingNoteTexts({
+            entityType: 'account',
+            accountId: ctx.accountId,
+            campaignId: null,
+            officeId: ctx.officeId,
+          });
+          return Array.from(
+            new Set(
+              accountPending
+                .map((text) => stripNewCandidateMarker(text, target.entityName))
+                .filter((text): text is string => text !== null),
+            ),
+          );
+        }
+
+        const bulletsFrom = (stored: string | null): string[] => {
+          if (!stored) return [];
+          const sections = [
+            extractContextSection(stored),
+            pruneExpiredTransientBullets(extractTransientSection(stored), editedAt),
+          ];
+          return sections
+            .filter((body): body is string => !!body)
+            .flatMap((body) => body.split('\n'))
+            .map((line) => line.trim().replace(/^-\s*/, '').trim())
+            .filter((line) => line.length > 0);
+        };
+
+        // Same (accountId, campaignId) resolution proposeTarget uses to
+        // write the row — the lookup has to match where the notes land.
+        const pendingRaw = await loadPendingNoteTexts({
+          entityType: distillEntityType,
+          accountId: distillEntityType === 'account' ? target.entityId : ctx.accountId,
+          campaignId: distillEntityType === 'campaign' ? target.entityId : null,
+          officeId: ctx.officeId,
+        });
+        // The other half of the partition: an account's pending set includes
+        // every candidate's marked items, which are about campaigns that don't
+        // exist yet. They must not suppress an account-level observation.
+        const pending =
+          distillEntityType === 'account'
+            ? pendingRaw.filter((text) => !hasNewCandidateMarker(text))
+            : pendingRaw;
+
+        return Array.from(
+          new Set([
+            ...bulletsFrom(target.priorStatusMarkdown),
+            ...bulletsFrom(target.priorSensitiveMarkdown),
+            ...pending,
+          ]),
+        );
+      };
+
+      const synthesizeTarget = async (target: Target): Promise<EntitySynthesisResult> => {
+        const lineBuffer: string[] = [];
+        const wlog = (line = ''): void => {
+          lineBuffer.push(line);
+        };
+
+        wlog('');
+        const statusTag =
+          target.entityStatus === 'account'
+            ? 'account'
+            : target.entityStatus === 'existing'
+              ? 'existing campaign'
+              : target.entityStatus === 'piece'
+                ? `piece of "${target.pieceCampaignName ?? '?'}"`
+                : 'NEW campaign candidate';
+        wlog(
+          `  • ${statusTag}: "${target.entityName}"  ·  ${target.observations.length} obs / ${target.fileIds.size} file(s)`,
+        );
+
+        // ── Distill (uniform across all entity kinds) ──────────────────────
+        // Every target — account, existing campaign, new candidate — runs the
+        // same distillation prompt, and we apply the resulting field_changes
+        // to the target's CurrentState so the synthesized at-a-glance bullets
+        // reflect current values + this scan's updates layered on top.
+        //
+        // NO PROPOSALS, BY DESIGN: the engine writes entity columns and
+        // *_changes rows directly with system-staff attribution (see
+        // persistTarget). distillAndEmit/proposeNewEntity are the v1
+        // review-gated pipeline's writers, not this engine's.
+        let distillResult: EntitySynthesisResult['distillResult'] = null;
+        const validatedChanges: ValidatedChange[] = [];
+        let distilledNotes: Array<{ text: string; source_file_ids: string[]; confidence: number }> =
+          [];
+        let candidates: CandidateInsight[] = [];
+        // A failed distill is a stage-3 failure: on the propose path the
+        // observations reach review ONLY through distillation, so carrying on
+        // would advance the cursor past them. Nothing for this target is
+        // proposed or applied; the driver's gate re-runs the window/day.
+        let distillFailed = false;
+        if (target.entityType === 'piece') {
+          // Pieces are markdown-only: no writable fields → nothing to distill.
+          // Observations flow straight into synthesis below.
+          wlog('      (piece — markdown-only; distillation skipped)');
+        } else
+          try {
+            // Captured OUTSIDE the closure: property narrowing ('piece' excluded
+            // by the guard above) doesn't propagate into callbacks.
+            const distillEntityType: 'account' | 'campaign' =
+              target.entityType === 'account' ? 'account' : 'campaign';
+            const baseState =
+              target.entityType === 'account'
+                ? target.accountState
+                : (target.campaignState ?? EMPTY_CAMPAIGN_STATE);
+            // ── Already-on-record set (propose path only) ─────────────────
+            // Review sits between distillation and synthesis on the propose
+            // path, so the synthesis merge — which is what normally drops a
+            // re-observed fact (status-synthesis "Merge operations (D25)"
+            // rule A) — no longer runs before a human is asked. Hand the
+            // recorded facts to distillation instead, so a restatement never
+            // becomes a card. Two sources: the entity's stored bullets, and
+            // note items already awaiting a decision.
+            //
+            // Deliberately empty on the apply/dryrun paths: synthesis runs in
+            // the same pass there and already handles this, and backfill
+            // output stays byte-faithful for the dryrun tool.
+            const knownFacts =
+              application === 'propose'
+                ? await timed('known-facts', () => collectKnownFacts(target, distillEntityType))
+                : [];
+            if (knownFacts.length > 0) {
+              wlog(
+                `      already on record: ${knownFacts.length} fact(s) — restatements suppressed`,
+              );
+            }
+
+            const dry = await timed('distill', () =>
+              runDistillation(distillEntityType, target.observations, baseState, knownFacts),
+            );
+            distilledNotes = dry.notes.map((n) => ({
+              text: n.text,
+              source_file_ids: n.source_file_ids,
+              confidence: n.confidence,
+            }));
+            distillResult = {
+              proposalsCreated: dry.field_changes.length,
+              notesWritten: dry.notes.length,
+              ambiguousWritten: 0,
+              driver: dry.driver,
+            };
+
+            // D2 (#38): assemble candidate insights from the distilled output.
+            // Pure reshaping — scope comes off the Target the attributor built;
+            // no extra LLM call, nothing persisted (D4) or embedded (D3).
+            candidates = toCandidateInsights({ ...target, accountId: ctx.accountId }, dry, wlog);
+            if (candidates.length > 0) {
+              wlog(`      candidates: ${candidates.length} insight candidate(s) (in-memory — D2)`);
+            }
+
+            // Validate every proposed field, drop no-ops + invalids. Same
+            // gates production review uses on approve — backfill mirrors
+            // them so auto-applied state matches what a reviewer-approved
+            // sync would produce.
+            const writeSpecs =
+              target.entityType === 'account'
+                ? (ACCOUNT_FIELD_WRITE as Record<string, FieldWriteSpec>)
+                : (CAMPAIGN_FIELD_WRITE as Record<string, FieldWriteSpec>);
+
+            let invalidCount = 0;
+            let noOpCount = 0;
+            for (const fc of dry.field_changes) {
+              const spec = writeSpecs[fc.field];
+              if (!spec) {
+                invalidCount += 1;
+                continue;
+              }
+              const validation = validateProposedValue(
+                target.entityType,
+                fc.field,
+                fc.proposed_value ?? null,
+              );
+              if (!validation.ok) {
+                invalidCount += 1;
+                wlog(`        ⚠ skip "${fc.field}": ${validation.reason}`);
+                continue;
+              }
+              const currentValue =
+                target.entityType === 'account'
+                  ? (target.accountState[fc.field as keyof AccountCurrentState] ?? null)
+                  : ((target.campaignState ?? EMPTY_CAMPAIGN_STATE)[
+                      fc.field as keyof CampaignCurrentState
+                    ] ?? null);
+              if (isNoOpChange(target.entityType, fc.field, currentValue, validation.value)) {
+                noOpCount += 1;
+                continue;
+              }
+              validatedChanges.push({
+                field: fc.field,
+                spec,
+                validatedValue: validation.value,
+                previousValue: currentValue,
+                proposedValueRaw: fc.proposed_value ?? null,
+                confidence: fc.confidence,
+                reasoning: fc.reasoning ?? null,
+                sourceFileIds: fc.source_file_ids ?? [],
+              });
+            }
+
+            const verb = target.entityStatus === 'new' ? 'would propose' : 'would update';
+            const persistTag = applyToDb
+              ? ''
+              : application === 'propose'
+                ? ' (→ review proposals)'
+                : ' (dryrun — not persisted)';
+            wlog(
+              `      ${verb}: ${validatedChanges.length} field changes${invalidCount > 0 ? ` (${invalidCount} invalid)` : ''}${noOpCount > 0 ? ` (${noOpCount} no-op)` : ''}, ${dry.notes.length} notes  [${dry.driver}]${persistTag}`,
+            );
+
+            // Layer validated proposed values onto the rendering state so
+            // synthesis sees the post-apply at-a-glance.
+            if (target.entityType === 'account') {
+              const populated: AccountCurrentState = { ...target.accountState };
+              for (const vc of validatedChanges) {
+                (populated as Record<string, string | null>)[vc.field] = vc.proposedValueRaw;
+              }
+              target.accountState = populated;
+            } else {
+              const populated: CampaignCurrentState = {
+                ...(target.campaignState ?? EMPTY_CAMPAIGN_STATE),
+              };
+              for (const vc of validatedChanges) {
+                (populated as Record<string, string | null>)[vc.field] = vc.proposedValueRaw;
+              }
+              target.campaignState = populated;
+            }
+
+            for (const vc of validatedChanges) {
+              const val = vc.proposedValueRaw ?? '(null)';
+              wlog(`        · ${vc.field} = ${val}  (${(vc.confidence * 100).toFixed(0)}%)`);
+            }
+          } catch (err) {
+            distillFailed = true;
+            stage3Failures++;
+            wlog(`      distill failed: ${summarizeError(err)}`);
+          }
+
+        if (distillFailed) {
+          wlog(
+            '      ✗ NOT proposed or applied — distill failed; counted as a stage-3 failure so the batch re-runs',
+          );
+          for (const line of lineBuffer) log(line);
+          return {
+            entityType: target.entityType,
+            entityName: target.entityName,
+            entityStatus: target.entityStatus,
+            observationsCount: target.observations.length,
+            filesCount: target.fileIds.size,
+            distillResult,
+            synthesizedMarkdown: '(distill failed — not proposed or synthesized)',
+            synthesizedSensitiveMarkdown: null,
+            synthesisMs: 0,
+            candidates,
+          };
+        }
+
+        // ── Synthesize (dual-output: general + sensitive) ───────────────
+        // ── PROPOSE path (forward): review applies, we don't ─────────────
+        // Field changes + notes validated above become review proposals;
+        // synthesis is deferred to GUB applyDecisions on approval (D7).
+        // Piece targets fall through to normal synthesis — their markdown
+        // is an automatic ratchet (Q5), and their rollup reaches the
+        // campaign's review card via the absorb-up observation.
+        if (application === 'propose' && target.entityType !== 'piece') {
+          try {
+            await timed('propose', () =>
+              proposeTarget({
+                ctx,
+                entityType: target.entityType === 'account' ? 'account' : 'campaign',
+                entityStatus: target.entityStatus === 'piece' ? 'existing' : target.entityStatus,
+                entityId: target.entityId,
+                entityName: target.entityName,
+                validatedChanges,
+                notes: distilledNotes,
+                driveSyncRunId,
+              }),
+            );
+          } catch (err) {
+            stage3Failures++;
+            wlog(`      ✗ propose failed: ${summarizeError(err)}`);
+          }
+          for (const line of lineBuffer) log(line);
+          return {
+            entityType: target.entityType,
+            entityName: target.entityName,
+            entityStatus: target.entityStatus,
+            observationsCount: target.observations.length,
+            filesCount: target.fileIds.size,
+            distillResult,
+            synthesizedMarkdown: '(proposed for review — synthesis at applyDecisions)',
+            synthesizedSensitiveMarkdown: null,
+            synthesisMs: 0,
+            candidates,
+          };
+        }
+
+        const synthStart = Date.now();
+        let synthFailed = false;
+        let synthesizedMarkdown: string;
+        let synthesizedSensitiveMarkdown: string | null = null;
+        try {
+          const approvedAdditionalUpdates = target.observations.map((o) => ({
+            text: o.observation.text,
+            source_file_ids: [o.sourceFileId],
+            // No reviewer-set sensitive flag during backfill — LLM classifies
+            // via the rubric in the prompt. Forward sync (when wired) will
+            // populate this from the reviewer's per-item toggle.
+          }));
+          const atAGlanceMap =
+            target.entityType === 'account'
+              ? accountFieldsAsMap(target.accountState)
+              : target.entityType === 'piece'
+                ? { Name: target.entityName, Campaign: target.pieceCampaignName ?? '—' }
+                : campaignFieldsAsMap(target.campaignState ?? EMPTY_CAMPAIGN_STATE);
+          // Per D23: pre-prune expired transient bullets from prior blobs
+          // BEFORE the LLM sees them. asOfDate = the scan day = editedAt.
+          const priorGeneralTransient = pruneExpiredTransientBullets(
+            extractTransientSection(target.priorStatusMarkdown ?? ''),
+            editedAt,
+          );
+          const priorSensitiveTransient = pruneExpiredTransientBullets(
+            extractTransientSection(target.priorSensitiveMarkdown ?? ''),
+            editedAt,
+          );
+
+          const renderedPrompt = renderStatusSynthesisV1Prompt({
+            entityType: target.entityType,
+            entityName: target.entityName,
+            parentContext:
+              target.entityType === 'campaign'
+                ? `account: ${ctx.accountName}`
+                : target.entityType === 'piece'
+                  ? `campaign: ${target.pieceCampaignName ?? '?'} · account: ${ctx.accountName}`
+                  : null,
+            // Merge per-tier × per-durability against prior bullets (D25 + D23).
+            currentContextBullets: extractContextSection(target.priorStatusMarkdown ?? '') ?? null,
+            currentSensitiveBullets:
+              extractContextSection(target.priorSensitiveMarkdown ?? '') ?? null,
+            currentGeneralTransientBullets: priorGeneralTransient,
+            currentSensitiveTransientBullets: priorSensitiveTransient,
+            scanDay: editedAt,
+            atAGlanceJson: JSON.stringify(atAGlanceMap, null, 2),
+            approvedFieldChangesJson: JSON.stringify([], null, 2),
+            approvedAdditionalUpdatesJson: JSON.stringify(approvedAdditionalUpdates, null, 2),
+          });
+          const res = await timed('synthesis', () =>
+            defaultLlm.complete({
+              model: DEFAULT_GEMINI_MODEL,
+              temperature: 0.2,
+              prompt: renderedPrompt,
+              tag: `backfill.${STATUS_SYNTHESIS_V1_VERSION}`,
+            }),
+          );
+          // Parse the quad-output. If delimiters are missing, the parser
+          // gates the whole response as sensitive — safer than leaking.
+          const parsed = parseQuadContextOutput(res.text);
+          const bullets = renderAtAGlanceBullets({
+            entityType: target.entityType,
+            ...(target.entityType === 'account'
+              ? { accountState: target.accountState }
+              : target.entityType === 'piece'
+                ? {
+                    pieceFields: {
+                      Name: target.entityName,
+                      Campaign: target.pieceCampaignName ?? '—',
+                    },
+                  }
+                : { campaignState: target.campaignState ?? EMPTY_CAMPAIGN_STATE }),
+          });
+          synthesizedMarkdown = assembleStatusMarkdown({
+            editedAt,
+            bullets,
+            contextProse: parsed.generalContext,
+            transientProse: parsed.generalTransient,
+          });
+          synthesizedSensitiveMarkdown =
+            parsed.sensitiveContext || parsed.sensitiveTransient
+              ? assembleSensitiveStatusMarkdown({
+                  editedAt,
+                  contextProse: parsed.sensitiveContext,
+                  transientProse: parsed.sensitiveTransient,
+                })
+              : null;
+        } catch (err) {
+          // Placeholder is for the LOG/result display only — it must never
+          // reach the DB: persistTarget writes statusMarkdown unconditionally,
+          // so persisting it would clobber the entity's accumulated dossier
+          // with "(synthesis failed…)", and since the cursor still advances,
+          // the day would never re-run to restore it.
+          synthFailed = true;
+          stage3Failures++;
+          synthesizedMarkdown = `(synthesis failed: ${summarizeError(err)})`;
+        }
+        const synthesisMs = Date.now() - synthStart;
+        wlog(
+          `      synthesized in ${fmtMs(synthesisMs)}${synthesizedSensitiveMarkdown ? ' (general + sensitive)' : ''}`,
+        );
+
+        // ── Apply (unless --dryrun) ─────────────────────────────────────
+        // Pieces persist whenever writes are on (automatic ratchet, Q5);
+        // account/campaign only in 'apply' mode (propose returned above).
+        if (target.entityType === 'piece' ? infraWrites : applyToDb) {
+          if (synthFailed) {
+            wlog(
+              "      ✗ NOT applied — synthesis failed; keeping the entity's prior status_markdown",
+            );
+          } else {
+            try {
+              await timed('db_writes', () =>
+                persistTarget({
+                  target,
+                  ctx,
+                  validatedChanges,
+                  synthesizedMarkdown,
+                  synthesizedSensitiveMarkdown,
+                }),
+              );
+              wlog('      ✓ applied (system-staff attribution)');
+            } catch (err) {
+              stage3Failures++;
+              wlog(`      apply failed: ${summarizeError(err)}`);
+            }
+          }
+        }
+
+        // Flush this entity's buffered log lines as one atomic block.
+        // Synchronous calls to log() — no await between them — so another
+        // worker can't interleave its flush in the middle of ours.
+        for (const line of lineBuffer) log(line);
+
+        return {
+          entityType: target.entityType,
+          entityName: target.entityName,
+          entityStatus: target.entityStatus,
+          observationsCount: target.observations.length,
+          filesCount: target.fileIds.size,
+          distillResult,
+          synthesizedMarkdown,
+          synthesizedSensitiveMarkdown,
+          synthesisMs,
+          candidates,
+        };
+      };
+
+      // ── Two-phase walk: pieces FIRST, then account/campaigns ─────────────
+      // A piece's high-level rolls up into its owning campaign's synthesis in
+      // the SAME scan (absorb-up), so pieces must finish before campaigns start.
+      const pieceTargets = targets.filter((t) => t.entityType === 'piece');
+      const mainTargets = targets.filter((t) => t.entityType !== 'piece');
+
+      const pieceResults =
+        pieceTargets.length > 0
+          ? await runWithConcurrency(pieceTargets, config.SYNTH_CONCURRENCY, synthesizeTarget)
+          : [];
+
+      // Absorb-up: one rollup bullet per piece, injected into the owning
+      // campaign target through the SAME channel as any approved bullet — the
+      // campaign synthesis dedupes/supersedes it like everything else. The
+      // stable source id `piece:<id>` keys supersession across re-runs.
+      // When the campaign has no direct obs this scan (piece-only day), a
+      // campaign target is CREATED so the rollup merges into the campaign's
+      // prior markdown NOW — a later scan won't have this piece's synthesis
+      // in hand, so deferring would drop the rollup.
+      for (let i = 0; i < pieceTargets.length; i++) {
+        const pt = pieceTargets[i]!;
+        const pr = pieceResults[i];
+        if (!pr || !pt.pieceCampaignId) continue;
+        const contextLines = (extractContextSection(pr.synthesizedMarkdown) ?? '')
+          .split('\n')
+          .map((l) => l.replace(/^-\s?/, '').trim())
+          .filter(Boolean);
+        const lead = contextLines[0];
+        if (!lead) continue;
+        let campaignTarget = mainTargets.find(
+          (t) => t.entityType === 'campaign' && t.entityId === pt.pieceCampaignId,
+        );
+        if (!campaignTarget) {
+          const row = await prisma.campaign.findUnique({ where: { id: pt.pieceCampaignId } });
+          if (!row) continue;
+          // The scope's record of the campaign (D48).
+          const record = (await readCampaignRecords([row], ctx.officeId)).get(row.id)!;
+          campaignTarget = {
+            entityType: 'campaign',
+            entityName: row.name,
+            entityStatus: 'existing',
+            entityId: row.id,
+            campaignFolderId: row.driveFolderId,
+            campaignFolderPath: null,
+            accountState: ctx.accountState,
+            campaignState: record.state,
+            priorStatusMarkdown: record.statusMarkdown,
+            priorSensitiveMarkdown: record.statusSensitiveMarkdown,
+            observations: [],
+            fileIds: new Set(),
+          };
+          mainTargets.push(campaignTarget);
+        }
+        // Deterministic dedupe: if the campaign's prior markdown already carries
+        // this exact rollup line, don't re-inject — the synthesis LLM does not
+        // reliably collapse identical bullets, and re-runs would stack copies.
+        if (campaignTarget.priorStatusMarkdown?.includes(lead)) {
+          continue;
+        }
+        campaignTarget.observations.push({
+          observation: { text: `Piece "${pt.entityName}": ${lead}` } as CampaignObservation,
+          sourceFileId: `piece:${pt.entityId}`,
+        });
+        log(`  ↑ absorb-up: piece "${pt.entityName}" → campaign "${campaignTarget.entityName}"`);
+      }
+
+      const mainResults =
+        mainTargets.length > 0
+          ? await runWithConcurrency(mainTargets, config.SYNTH_CONCURRENCY, synthesizeTarget)
+          : [];
+
+      synthesized.push(...pieceResults, ...mainResults);
+    }
+
+    return {
+      filesAttempted: batch.length,
+      filesExtracted,
+      filesSkipped,
+      filesErrored,
+      transientFileErrors,
+      filesZeroObs,
+      accountObsTotal: accountBucket.length,
+      campaignObsTotal,
+      campaignBuckets: campaignBucketsList,
+      accountLevelFiles,
+      campaignObsDiscarded,
+      synthesized,
+      candidates: synthesized.flatMap((r) => r.candidates),
+      stage3Failures,
+      ideaStats: ideaCtx?.stats ?? null,
+      snapshotWriteFailures,
+      filesUnchanged,
+      filesUnchangedBeforeDownload,
+      filesTrashed,
+    };
   }
 
-  return {
-    filesAttempted: batch.length,
-    filesExtracted,
-    filesSkipped,
-    filesErrored,
-    transientFileErrors,
-    filesZeroObs,
-    accountObsTotal: accountBucket.length,
-    campaignObsTotal,
-    campaignBuckets: campaignBucketsList,
-    accountLevelFiles,
-    campaignObsDiscarded,
-    synthesized,
-    candidates: synthesized.flatMap((r) => r.candidates),
-    stage3Failures,
-    ideaStats: ideaCtx?.stats ?? null,
-    snapshotWriteFailures,
-    filesUnchanged,
-    filesUnchangedBeforeDownload,
-    filesTrashed,
-  };
+  return { size: batch.length, profile, readFile, merge };
 }
