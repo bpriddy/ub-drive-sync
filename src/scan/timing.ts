@@ -3,6 +3,7 @@
 import { logger } from '../logger';
 import { log, rule, fmtMs } from './output';
 import { llmUsageByTag, resetLlmUsage } from '../ai/usage-tally';
+import { taskSlot } from '../sched/context';
 
 // ── Phase timing ─────────────────────────────────────────────────────────────
 //
@@ -30,13 +31,30 @@ class PhaseTimer {
 
 let phaseTimer: PhaseTimer | null = null;
 
+/**
+ * Inside a task (D54) the timer lives in the task's slot, created on first
+ * use, so concurrent days time only their own phases. Outside a task it is
+ * the process-wide timer, which stays off until resetPhaseTimer.
+ */
+const TIMER_SLOT = 'scan.timing.timer';
+interface TimerSlot {
+  timer: PhaseTimer;
+}
+function timerSlot(): TimerSlot | null {
+  return taskSlot<TimerSlot>(TIMER_SLOT, () => ({ timer: new PhaseTimer() }));
+}
+function currentTimer(): PhaseTimer | null {
+  return timerSlot()?.timer ?? phaseTimer;
+}
+
 export async function timed<T>(phase: string, fn: () => Promise<T>): Promise<T> {
-  if (!phaseTimer) return fn();
+  const timer = currentTimer();
+  if (!timer) return fn();
   const start = Date.now();
   try {
     return await fn();
   } finally {
-    phaseTimer.add(phase, Date.now() - start);
+    timer.add(phase, Date.now() - start);
   }
 }
 
@@ -101,9 +119,10 @@ function printLlmUsageSummary(): void {
 }
 
 export function printPhaseSummary(wallClockMs: number): void {
-  if (!phaseTimer) return;
+  const timer = currentTimer();
+  if (!timer) return;
   printLlmUsageSummary();
-  const { rows, totalMs: instrumentedMs } = phaseTimer.summary();
+  const { rows, totalMs: instrumentedMs } = timer.summary();
   if (rows.length === 0) return;
   log('');
   log(rule('Phase timing (this scan)'));
@@ -150,8 +169,14 @@ function printPeakMemory(): void {
   logger.info({ peakRssBytes, heapUsedBytes }, '[drive.memory] run peak');
 }
 
-/** Fresh timer for a new run (was `phaseTimer = new PhaseTimer()` inline). */
+/**
+ * Fresh timer and usage tally for a new run (was `phaseTimer = new
+ * PhaseTimer()` inline): the current task's inside one, the process's
+ * outside. Tasks sharing a day's slots share them, so reset once per day.
+ */
 export function resetPhaseTimer(): void {
-  phaseTimer = new PhaseTimer();
+  const slot = timerSlot();
+  if (slot) slot.timer = new PhaseTimer();
+  else phaseTimer = new PhaseTimer();
   resetLlmUsage();
 }
