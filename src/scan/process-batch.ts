@@ -1085,37 +1085,55 @@ export async function openDayBatch(
     // facts the names establish; non-collections return empty. Routing is
     // deterministic from the folder's attribution — campaign zone to the
     // campaign's bucket, account zone to the account bucket.
-    let assetFoldersChecked = 0;
-    let assetFolderObs = 0;
-    for (const [folderKey, bf] of binaryOnlyFolders) {
-      if (foldersWithText.has(folderKey)) continue;
-      assetFoldersChecked++;
-      try {
-        const res = await timed('interpret_asset_folder', () =>
-          interpretAssetFolder({
-            accountName: ctx.accountName,
-            campaignName:
-              bf.attribution.ownerType === 'campaign' ? bf.attribution.campaignName : null,
-            folderPath: bf.folderPath,
-            fileNames: bf.fileNames,
-          }),
-        );
-        if (res.observations.length === 0) continue;
-        log(
-          `    ◈ ${bf.folderPath}  (${bf.fileNames.length} binaries) → ${res.observations.length} asset obs  [${res.driver}]`,
-        );
-        for (const obs of res.observations) {
-          pushRoutedObs(obs, bf.firstFileId, bf.attribution);
-          assetFolderObs++;
+    //
+    // The calls are independent (each sees only its own folder), so they run
+    // in parallel (D54); their results are applied in folder order, so the
+    // observations and the log are the same as a one-at-a-time pass.
+    const assetFolders = Array.from(binaryOnlyFolders).filter(
+      ([folderKey]) => !foldersWithText.has(folderKey),
+    );
+    const assetResults = await runWithConcurrency(
+      assetFolders,
+      config.SYNTH_CONCURRENCY,
+      async ([, bf]) => {
+        try {
+          const res = await timed('interpret_asset_folder', () =>
+            interpretAssetFolder({
+              accountName: ctx.accountName,
+              campaignName:
+                bf.attribution.ownerType === 'campaign' ? bf.attribution.campaignName : null,
+              folderPath: bf.folderPath,
+              fileNames: bf.fileNames,
+            }),
+          );
+          return { ok: true as const, res };
+        } catch (err) {
+          return { ok: false as const, err };
         }
-      } catch (err) {
-        log(`    ✗ asset-folder interpret failed for ${bf.folderPath}: ${summarizeError(err)}`);
+      },
+    );
+    const assetFoldersChecked = assetFolders.length;
+    let assetFolderObs = 0;
+    assetFolders.forEach(([, bf], i) => {
+      const r = assetResults[i]!;
+      if (!r.ok) {
+        log(`    ✗ asset-folder interpret failed for ${bf.folderPath}: ${summarizeError(r.err)}`);
         // Not a file error (the files themselves skipped on mime), but the
         // folder's asset observations are lost the same way — count only the
         // transient class toward the re-run gate.
-        if (isTransientFailure(err)) transientFileErrors++;
+        if (isTransientFailure(r.err)) transientFileErrors++;
+        return;
       }
-    }
+      const res = r.res;
+      if (res.observations.length === 0) return;
+      log(
+        `    ◈ ${bf.folderPath}  (${bf.fileNames.length} binaries) → ${res.observations.length} asset obs  [${res.driver}]`,
+      );
+      for (const obs of res.observations) {
+        pushRoutedObs(obs, bf.firstFileId, bf.attribution);
+        assetFolderObs++;
+      }
+    });
 
     // Materialize campaign-bucket list for the outcome + summary printing.
     const campaignBucketsList: CampaignBucket[] = Array.from(campaignBuckets.values()).sort(

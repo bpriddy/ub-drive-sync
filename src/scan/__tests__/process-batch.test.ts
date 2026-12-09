@@ -208,3 +208,55 @@ describe('processBatch — restricted-worklist write failures', () => {
     expect(outcome.transientFileErrors).toBe(0);
   });
 });
+
+describe('processBatch — binaries-only folders', () => {
+  function image(id: string, folder: string): TraversedFile {
+    return {
+      ...file(id),
+      name: `${id}.otf`,
+      mimeType: 'font/otf',
+      parents: [folder],
+      path: `Account One / ${folder} / ${id}.otf`,
+    };
+  }
+
+  it('checks the folders in parallel and applies their results in folder order', async () => {
+    m.extractText.mockResolvedValue({ kind: 'skip', reason: 'unsupported_mime' });
+    // The first folder answers last: a one-at-a-time pass would take the sum.
+    const delay: Record<string, number> = {
+      'Account One / f1': 60,
+      'Account One / f2': 5,
+      'Account One / f3': 20,
+    };
+    let inFlight = 0;
+    let maxInFlight = 0;
+    m.interpretAssetFolder.mockImplementation(async (a: { folderPath: string }) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, delay[a.folderPath]));
+      inFlight--;
+      return {
+        observations: [{ text: `fonts in ${a.folderPath}`, reasoning: 'names', confidence: 0.9 }],
+        driver: 'stub',
+      };
+    });
+
+    await processBatch([image('a', 'f1'), image('b', 'f2'), image('c', 'f3')], opts('apply'));
+
+    expect(maxInFlight).toBe(2); // SYNTH_CONCURRENCY in this suite
+    const folderLines = m.logLines.filter((l) => l.includes('◈ Account One /'));
+    expect(folderLines.map((l) => l.trim().split('  ')[0])).toEqual([
+      '◈ Account One / f1',
+      '◈ Account One / f2',
+      '◈ Account One / f3',
+    ]);
+    const distilled = m.runDistillation.mock.calls.flatMap(
+      (c) => JSON.stringify(c).match(/fonts in Account One \/ f\d/g) ?? [],
+    );
+    expect(distilled).toEqual([
+      'fonts in Account One / f1',
+      'fonts in Account One / f2',
+      'fonts in Account One / f3',
+    ]);
+  });
+});
