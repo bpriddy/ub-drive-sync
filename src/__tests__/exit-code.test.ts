@@ -32,6 +32,11 @@ describe('exitCodeFor', () => {
     });
   });
 
+  it('backfill-pending stopped before its scheduler counts the forward drain alone', () => {
+    expect(exitCodeFor('backfill-pending', { drain: drain(0, 0), scheduler: null })).toBe(0);
+    expect(exitCodeFor('backfill-pending', { drain: drain(1, 0), scheduler: null })).toBe(1);
+  });
+
   it('exits 0 for a clean drain, recoveries included', () => {
     expect(exitCodeFor('backfill-pending', { scheduler: drain(0, 0), drain: drain(0, 0) })).toBe(0);
     expect(exitCodeFor('forward-all', { enqueued: 0, drain: drain(0, 0) })).toBe(0);

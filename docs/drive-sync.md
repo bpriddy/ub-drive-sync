@@ -402,10 +402,16 @@ a new Backfill click can queue without waiting for stale-recovery.
 `main.js scheduler` is the backfill as ONE long-lived execution: it claims
 every pending `bootstrap` request and runs each scope's queue (D53) to its
 end in this process, many scopes at once, through the scheduler
-(`src/sched/core.ts`). `backfill-pending` (gub-admin's Backfill button) runs
-the same scheduler for the bootstrap requests, then drains the forward
-requests. The one-day-per-row continuation chain is gone.
+(`src/sched/core.ts`). `backfill-pending` (gub-admin's Backfill button)
+drains the forward requests first, then runs the same scheduler for the
+bootstrap requests. The one-day-per-row continuation chain is gone.
 
+- **One at a time.** A scheduler holds a Postgres session advisory lock
+  (`hashtext('ub-drive-sync.scheduler')`) on its own single-connection
+  PrismaClient for its whole run (`src/sched/instance-lock.ts`). Another
+  execution that can't take it skips the scheduler and logs that another
+  scheduler is running (its idle claim picks up new requests). A SIGTERM
+  also stops new forward claims.
 - **Listing.** A claimed scope first lists the drives that have no queue
   yet (H's page-by-page listing; at most 2 scopes list at once), before it
   joins the scheduler, so a big first listing doesn't hold up other scopes.

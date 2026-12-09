@@ -46,6 +46,7 @@ import { Scheduler, type RunResult } from './core';
 import { SchedMetrics } from './metrics';
 import { ReservingProbe, type GatePacer } from './probe';
 import type { ResourceName } from './types';
+import { tryAcquireSchedulerLock, type SchedulerLock } from './instance-lock';
 
 /** What the runner calls outside itself; the tests replace them. */
 export interface RunSchedulerDeps {
@@ -61,6 +62,8 @@ export interface RunSchedulerDeps {
   sleep: (ms: number) => Promise<void>;
   /** Where the metrics and the `[sched.run]` line go (the scan log). */
   emit: (line: string) => void;
+  /** The single-instance guard (instance-lock.ts): null when another scheduler runs. */
+  lock: () => Promise<SchedulerLock | null>;
 }
 
 const DEFAULT_DEPS: RunSchedulerDeps = {
@@ -75,6 +78,7 @@ const DEFAULT_DEPS: RunSchedulerDeps = {
   now: Date.now,
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   emit: (line) => log(line),
+  lock: () => tryAcquireSchedulerLock(),
 };
 
 export interface RunSchedulerOptions {
@@ -113,6 +117,8 @@ export interface ScopeSummary {
 
 /** The mode's outcome; `failed` and `requeuedAtExit` set the exit code (exit-code.ts). */
 export interface SchedulerRunSummary {
+  /** Another scheduler holds the lock: this one did nothing. */
+  skipped: boolean;
   scopes: ScopeSummary[];
   daysMerged: number;
   daysFailed: number;
@@ -141,6 +147,43 @@ const RECLAIM_EVERY_MS = 5 * 60_000;
 export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRunSummary> {
   const d: RunSchedulerDeps = { ...DEFAULT_DEPS, ...o.deps };
   const startedAt = d.now();
+  // One scheduler at a time (instance-lock.ts), held for the whole run.
+  const instance = await d.lock();
+  if (!instance) {
+    log('[sched] another scheduler is running; its idle claim picks up new requests');
+    return {
+      skipped: true,
+      scopes: [],
+      daysMerged: 0,
+      daysFailed: 0,
+      failed: 0,
+      requeuedAtExit: 0,
+      released: 0,
+      trialStopped: 0,
+      leftRunning: 0,
+      durationMs: d.now() - startedAt,
+      peakRssMiB: 0,
+    };
+  }
+  try {
+    return await runLocked(o, d, startedAt);
+  } finally {
+    await instance.release().catch((err: unknown) =>
+      console.error(
+        JSON.stringify({
+          msg: 'sched.lock_release_failed',
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      ),
+    );
+  }
+}
+
+async function runLocked(
+  o: RunSchedulerOptions,
+  d: RunSchedulerDeps,
+  startedAt: number,
+): Promise<SchedulerRunSummary> {
   const lim = d.limits();
   const drive = d.driveLimiter();
 
@@ -397,6 +440,7 @@ export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRun
 
   const peakRssMiB = Math.round((process.resourceUsage().maxRSS * 1024) / 1024 / 1024);
   const summary: SchedulerRunSummary = {
+    skipped: false,
     scopes: finished,
     daysMerged,
     daysFailed,

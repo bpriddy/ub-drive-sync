@@ -530,7 +530,11 @@ async function processOne(req: {
  * was done.
  */
 export async function processBackfillQueue(
-  opts: { sleep?: (ms: number) => Promise<void> } = {},
+  opts: {
+    sleep?: (ms: number) => Promise<void>;
+    /** Checked before each claim: once true, nothing new is claimed (a SIGTERM). */
+    shouldStop?: () => boolean;
+  } = {},
 ): Promise<ProcessBackfillQueueResult> {
   const pause = opts.sleep ?? sleep;
   const reclaimed = await reclaimStaleRunning();
@@ -550,6 +554,7 @@ export async function processBackfillQueue(
   const backingOff = new Set<string>();
 
   while (summary.processed < MAX_REQUESTS_PER_INVOCATION) {
+    if (opts.shouldStop?.()) break;
     const claimed = await claimNext();
     if (!claimed) {
       const dueInMs = await msUntilNextBackoffEnds();

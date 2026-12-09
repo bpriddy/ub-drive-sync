@@ -408,19 +408,23 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
     }
 
     case 'backfill-pending': {
-      // gub-admin's Backfill button (D54): bootstrap requests run on the
-      // scheduler, then the forward requests still drain one by one (until
-      // forward sync moves onto the scheduler, item E). No reapStaleSyncs():
-      // that is for the legacy poll/runner sync-runs; the queue reclaims its
-      // own stale rows.
-      const scheduler = await runSchedulerMode();
-      const drain = await processBackfillQueue();
-      return { scheduler, drain } as unknown as Record<string, unknown>;
+      // gub-admin's Backfill button (D54). The forward requests drain first
+      // (each is quick; the scheduler can run for hours), then the bootstrap
+      // requests run on the scheduler, until forward sync moves onto it too
+      // (item E). A SIGTERM stops both: no new forward claim, and the
+      // scheduler hands its idle scopes back. No reapStaleSyncs(): that is
+      // for the legacy poll/runner sync-runs; the queue reclaims its own.
+      return withStopSignal(async (signal) => {
+        const drain = await processBackfillQueue({ shouldStop: () => signal.aborted });
+        const scheduler = signal.aborted ? null : await runSchedulerMode(signal);
+        return { drain, scheduler } as unknown as Record<string, unknown>;
+      });
     }
 
     case 'scheduler': {
-      const result = await runSchedulerMode();
-      return result as unknown as Record<string, unknown>;
+      return withStopSignal(
+        async (signal) => (await runSchedulerMode(signal)) as unknown as Record<string, unknown>,
+      );
     }
 
     case 'forward-all': {
@@ -524,30 +528,35 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
   }
 }
 
-/**
- * The backfill on the scheduler (D54, ub-drive-sync#115). Cloud Run passes
- * only the mode, so the trial's controls are env vars. SIGTERM (a cancel or
- * the task timeout) stops it: no new work, and every idle scope goes back to
- * pending at its place in line.
- */
-async function runSchedulerMode(): Promise<SchedulerRunSummary> {
+/** Run `fn` with a signal that SIGTERM (a cancel, the task timeout) or SIGINT aborts. */
+async function withStopSignal<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const stop = new AbortController();
   const onTerm = (): void => stop.abort();
   process.once('SIGTERM', onTerm);
   process.once('SIGINT', onTerm);
   try {
-    return await runScheduler({
-      scopeFilter: config.SCHED_SCOPE_FILTER,
-      maxDays: config.SCHED_MAX_DAYS,
-      stopAfterFullDays: config.SCHED_STOP_AFTER_FULL_DAYS,
-      fullDayMinFiles: config.SCHED_FULL_DAY_MIN_FILES,
-      idleExitMs: config.SCHED_IDLE_EXIT_MS,
-      signal: stop.signal,
-    });
+    return await fn(stop.signal);
   } finally {
     process.off('SIGTERM', onTerm);
     process.off('SIGINT', onTerm);
   }
+}
+
+/**
+ * The backfill on the scheduler (D54, ub-drive-sync#115). Cloud Run passes
+ * only the mode, so the trial's controls are env vars. `signal` stops it: no
+ * new work, and every idle scope goes back to pending at its place in line.
+ * Only one runs at a time (instance-lock.ts); another execution skips it.
+ */
+function runSchedulerMode(signal: AbortSignal): Promise<SchedulerRunSummary> {
+  return runScheduler({
+    scopeFilter: config.SCHED_SCOPE_FILTER,
+    maxDays: config.SCHED_MAX_DAYS,
+    stopAfterFullDays: config.SCHED_STOP_AFTER_FULL_DAYS,
+    fullDayMinFiles: config.SCHED_FULL_DAY_MIN_FILES,
+    idleExitMs: config.SCHED_IDLE_EXIT_MS,
+    signal,
+  });
 }
 
 async function main(): Promise<number> {

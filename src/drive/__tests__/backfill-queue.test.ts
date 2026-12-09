@@ -264,3 +264,15 @@ describe("processBackfillQueue — the execution's exit code", () => {
     expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(0);
   });
 });
+
+describe('processBackfillQueue — a stop', () => {
+  it('claims nothing once stopping', async () => {
+    addRow();
+    const summary = await processBackfillQueue({
+      sleep: async () => undefined,
+      shouldStop: () => true,
+    });
+    expect(summary.processed).toBe(0);
+    expect(m.runForward).not.toHaveBeenCalled();
+  });
+});

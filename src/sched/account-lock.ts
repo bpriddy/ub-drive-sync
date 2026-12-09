@@ -9,8 +9,8 @@
  * the same way but are NOT locked yet (persistNewCampaignTarget; deferred by
  * the owner): two offices can still create the same content-born campaign.
  *
- * Process-wide; only one scheduler runs at a time, so a process lock is
- * enough. Take the lock before a DB connection (withDbConnection),
+ * Process-wide: enough because only one scheduler runs at a time, which the
+ * Postgres advisory lock in instance-lock.ts guarantees across executions. Take the lock before a DB connection (withDbConnection),
  * never the other way round.
  */
 const locks = new Map<string, Promise<void>>();

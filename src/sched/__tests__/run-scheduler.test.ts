@@ -182,6 +182,7 @@ function deps(claims: ClaimedRequest[][], over: Partial<RunSchedulerDeps> = {}) 
     },
     limits,
     emit: (line) => lines.push(line),
+    lock: async () => ({ release: async () => undefined }),
     ...over,
   };
   return { d, lines };
@@ -349,5 +350,27 @@ describe('runScheduler', () => {
     expect(w.rows.get('req-a')).toBe('running'); // the stale reclaim hands it back later
     await sleep(200);
     expect([...w.rows.values()].filter((s) => s === 'pending')).toHaveLength(0);
+  });
+
+  it('a second scheduler backs off while another holds the lock, and the lock is released at the end', async () => {
+    w.queues.set('acc-a', [{ date: '2024-01-01', files: 1 }]);
+    let held = false;
+    const lock = async () => {
+      if (held) return null;
+      held = true;
+      return {
+        release: async () => {
+          held = false;
+        },
+      };
+    };
+    const first = deps([[req('req-a', 'acc-a', 5)]], { lock });
+    const second = deps([[req('req-b', 'acc-b', 5)]], { lock });
+    const running = runScheduler({ idleExitMs: 30, claimEveryMs: 2, deps: first.d });
+    const skipped = await runScheduler({ idleExitMs: 30, claimEveryMs: 2, deps: second.d });
+    expect(skipped).toMatchObject({ skipped: true, daysMerged: 0, scopes: [] });
+    expect(second.d.claim).not.toHaveBeenCalled();
+    expect(await running).toMatchObject({ skipped: false, daysMerged: 1 });
+    expect(held).toBe(false);
   });
 });
