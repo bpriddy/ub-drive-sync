@@ -12,13 +12,11 @@
  *   cron                     → alias for run-full-sync
  *   notify                   → notifyReviewers   (on-demand email fan-out)
  *   sweep-expired            → sweepExpiredProposals (cron target)
- *   backfill-pending         → processBackfillQueue (drains the
- *                                                    drive_backfill_requests
- *                                                    queue — bootstrap rows
- *                                                    day-walk + auto-apply;
- *                                                    forward rows drain the
- *                                                    Activity window and
- *                                                    PROPOSE for review)
+ *   backfill-pending         → runScheduler for the bootstrap requests
+ *                                (D54: one long-lived execution, the same
+ *                                as `scheduler`), then processBackfillQueue
+ *                                for the forward requests (the Activity
+ *                                window, PROPOSE for review)
  *   scheduler                → runScheduler (D54: one long-lived execution
  *                                             claims every pending backfill
  *                                             request and runs each scope's
@@ -61,7 +59,7 @@ import {
   startFullSync,
 } from './drive/runner';
 import { enqueueForwardRuns, processBackfillQueue } from './drive/backfill-queue';
-import { runScheduler } from './sched/run-scheduler';
+import { runScheduler, type SchedulerRunSummary } from './sched/run-scheduler';
 import { parseSeedEditStatsArgs, seedEditStats } from './forward/seed';
 import { parseRefreshSnapshotsArgs, refreshFileSnapshots } from './drive/snapshot-refresh';
 import { runCampaignMerge } from './drive/campaign-merge';
@@ -410,36 +408,19 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
     }
 
     case 'backfill-pending': {
-      // No reapStaleSyncs() here — that's for the legacy poll/runner
-      // sync-runs. The backfill queue does its own stale-recovery on
-      // entry (rows stuck in 'running' for >60min).
-      const result = await processBackfillQueue();
-      return result as unknown as Record<string, unknown>;
+      // gub-admin's Backfill button (D54): bootstrap requests run on the
+      // scheduler, then the forward requests still drain one by one (until
+      // forward sync moves onto the scheduler, item E). No reapStaleSyncs():
+      // that is for the legacy poll/runner sync-runs; the queue reclaims its
+      // own stale rows.
+      const scheduler = await runSchedulerMode();
+      const drain = await processBackfillQueue();
+      return { scheduler, drain } as unknown as Record<string, unknown>;
     }
 
     case 'scheduler': {
-      // D54 (ub-drive-sync#115): the backfill on the scheduler. Cloud Run
-      // passes only the mode, so the trial's controls are env vars. SIGTERM
-      // (a cancel or the task timeout) stops it: no new work, and every
-      // scope still open goes back to pending at its place in line.
-      const stop = new AbortController();
-      const onTerm = (): void => stop.abort();
-      process.once('SIGTERM', onTerm);
-      process.once('SIGINT', onTerm);
-      try {
-        const result = await runScheduler({
-          scopeFilter: config.SCHED_SCOPE_FILTER,
-          maxDays: config.SCHED_MAX_DAYS,
-          stopAfterFullDays: config.SCHED_STOP_AFTER_FULL_DAYS,
-          fullDayMinFiles: config.SCHED_FULL_DAY_MIN_FILES,
-          idleExitMs: config.SCHED_IDLE_EXIT_MS,
-          signal: stop.signal,
-        });
-        return result as unknown as Record<string, unknown>;
-      } finally {
-        process.off('SIGTERM', onTerm);
-        process.off('SIGINT', onTerm);
-      }
+      const result = await runSchedulerMode();
+      return result as unknown as Record<string, unknown>;
     }
 
     case 'forward-all': {
@@ -540,6 +521,32 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
       const result = await runIdeaExtraction({ ...target, apply: args.confirm ?? false });
       return result as unknown as Record<string, unknown>;
     }
+  }
+}
+
+/**
+ * The backfill on the scheduler (D54, ub-drive-sync#115). Cloud Run passes
+ * only the mode, so the trial's controls are env vars. SIGTERM (a cancel or
+ * the task timeout) stops it: no new work, and every idle scope goes back to
+ * pending at its place in line.
+ */
+async function runSchedulerMode(): Promise<SchedulerRunSummary> {
+  const stop = new AbortController();
+  const onTerm = (): void => stop.abort();
+  process.once('SIGTERM', onTerm);
+  process.once('SIGINT', onTerm);
+  try {
+    return await runScheduler({
+      scopeFilter: config.SCHED_SCOPE_FILTER,
+      maxDays: config.SCHED_MAX_DAYS,
+      stopAfterFullDays: config.SCHED_STOP_AFTER_FULL_DAYS,
+      fullDayMinFiles: config.SCHED_FULL_DAY_MIN_FILES,
+      idleExitMs: config.SCHED_IDLE_EXIT_MS,
+      signal: stop.signal,
+    });
+  } finally {
+    process.off('SIGTERM', onTerm);
+    process.off('SIGINT', onTerm);
   }
 }
 

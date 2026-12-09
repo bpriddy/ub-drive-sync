@@ -54,7 +54,9 @@ import {
   noteDayRetry,
   takeOverMergedDay,
   type ClaimedRequest,
+  type MergedDay,
 } from '../drive/backfill-queue';
+import { mergedMarker } from '../drive/day-runs';
 
 /** What the source calls outside itself; the tests replace them. */
 export interface ScopeSourceDeps {
@@ -138,6 +140,8 @@ interface CurrentDay {
 interface OwedDrain {
   opened: OpenedDay;
   openedAt: number;
+  /** The marker on its row (day-runs.ts): kept first on its later log writes. */
+  marker: string;
 }
 
 export class BackfillScopeSource implements ScopeSource {
@@ -159,7 +163,7 @@ export class BackfillScopeSource implements ScopeSource {
   /** The current day's merge has written: a retry only drains it. */
   private owed: OwedDrain | null = null;
   /** The day row found merged by an earlier process: this open only drains it. */
-  private takenOver = false;
+  private takenOver: MergedDay | null = null;
   private openAttempts = 0;
   /** Drained days whose row couldn't be completed: held (heartbeated) until the end. */
   private readonly undoneRows = new Set<string>();
@@ -251,7 +255,7 @@ export class BackfillScopeSource implements ScopeSource {
       return 'stop';
     }
     current.attempts++;
-    const mergedDay = this.owed ? current.date : null;
+    const mergedDay = this.owed ? this.owed.marker : null;
     this.captureLog.push(
       '',
       `[day ${day.date} failed${mergedDay ? ' after its merge wrote' : ''}, attempt ${current.attempts}/${this.maxDayAttempts}] ${message}`,
@@ -353,7 +357,7 @@ export class BackfillScopeSource implements ScopeSource {
     const args = this.args();
     const captureLog: string[] = [];
     const collector = dayCollector(captureLog);
-    this.takenOver = false;
+    this.takenOver = null;
     let opened: OpenedDay | null;
     try {
       opened = await withTaskContext(
@@ -383,9 +387,14 @@ export class BackfillScopeSource implements ScopeSource {
       return null;
     }
     this.captureLog = captureLog;
-    if (this.takenOver) {
+    // Set by runIdFor during the open (TypeScript can't see that).
+    const takeover = this.takenOver as MergedDay | null;
+    if (takeover) {
+      // Drain only the queue rows that merge read: rows queued for the date
+      // since (a drive linked later) open as a normal day after.
+      opened.plan.queuedRowIds = takeover.rowIds;
       log(`  ↻ ${opened.date} was merged by an earlier run: draining it only`);
-      this.owed = { opened, openedAt };
+      this.owed = { opened, openedAt, marker: takeover.marker };
       return this.drainOnlyHandle(this.owed);
     }
     return this.handle(opened, collector.slots, openedAt);
@@ -427,8 +436,8 @@ export class BackfillScopeSource implements ScopeSource {
         .catch(() => undefined);
     }
     const merged = await this.deps.takeOverMergedDay(this.request, date);
-    this.takenOver = merged !== null;
-    const runId = merged ?? (await this.deps.createDayRun(this.request, date));
+    this.takenOver = merged;
+    const runId = merged?.runId ?? (await this.deps.createDayRun(this.request, date));
     this.current = { date, runId, attempts: 0 };
     return runId;
   }
@@ -489,8 +498,11 @@ export class BackfillScopeSource implements ScopeSource {
           // A gate failure (DayGateError) re-runs the whole day.
           deps.checkDayGates(args, opened.plan, outcome);
           // The merge's writes are in: from here a retry only drains.
-          this.owed = { opened, openedAt };
-          await deps.markDayMerged(runId, date);
+          // Drain failures get their own retries: the merge's are spent.
+          this.current!.attempts = 0;
+          const rowIds = [...opened.plan.queuedRowIds];
+          this.owed = { opened, openedAt, marker: mergedMarker(date, rowIds) };
+          await deps.markDayMerged(runId, date, rowIds);
           await this.drain(this.owed);
         }).finally(() => this.inFlight--);
       },

@@ -221,7 +221,7 @@ describe("processBackfillQueue — the execution's exit code", () => {
     m.runForward.mockRejectedValue(new Error('still down'));
     const summary = await drain();
     expect(summary).toMatchObject({ failed: 1, requeuedAtExit: 0 });
-    expect(exitCodeFor('backfill-pending', { ...summary })).toBe(1);
+    expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(1);
     expect(exitCodeFor('forward-all', { drain: summary })).toBe(1);
   });
 
@@ -230,7 +230,7 @@ describe("processBackfillQueue — the execution's exit code", () => {
     m.runForward.mockRejectedValueOnce(new Error('transient boom')).mockResolvedValue(RESULT);
     const summary = await drain();
     expect(summary).toMatchObject({ recovered: 1, failed: 0, requeuedAtExit: 0 });
-    expect(exitCodeFor('backfill-pending', { ...summary })).toBe(0);
+    expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(0);
     expect(row.errorMessage).toBeNull();
     expect(row.logSummary).toContain('[recovered on attempt 2/3; previous error: transient boom]');
   });
@@ -244,7 +244,7 @@ describe("processBackfillQueue — the execution's exit code", () => {
     expect(summary).toMatchObject({ processed: 1, retriedLater: 1, requeuedAtExit: 1, failed: 0 });
     expect(row.status).toBe('pending');
     expect(row.errorMessage).toBe('down again');
-    expect(exitCodeFor('backfill-pending', { ...summary })).toBe(1);
+    expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(1);
   });
 
   it('does not count a row that a concurrent execution finished meanwhile', async () => {
@@ -261,6 +261,6 @@ describe("processBackfillQueue — the execution's exit code", () => {
     const summary = await drain();
     expect(m.runForward).toHaveBeenCalledTimes(1);
     expect(summary).toMatchObject({ retriedLater: 1, requeuedAtExit: 0 });
-    expect(exitCodeFor('backfill-pending', { ...summary })).toBe(0);
+    expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(0);
   });
 });

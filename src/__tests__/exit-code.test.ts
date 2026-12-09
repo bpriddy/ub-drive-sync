@@ -12,8 +12,14 @@ const drain = (failed: number, requeuedAtExit: number) => ({
 
 describe('exitCodeFor', () => {
   it('exits 1 when a drain left a row failed or still re-queued', () => {
-    expect(exitCodeFor('backfill-pending', drain(1, 0))).toBe(1);
-    expect(exitCodeFor('backfill-pending', drain(0, 1))).toBe(1);
+    expect(exitCodeFor('backfill-pending', { scheduler: drain(0, 0), drain: drain(1, 0) })).toBe(1);
+    expect(exitCodeFor('backfill-pending', { scheduler: drain(0, 0), drain: drain(0, 1) })).toBe(1);
+    expect(
+      exitCodeFor('backfill-pending', {
+        scheduler: { failed: 1, requeuedAtExit: 0 },
+        drain: drain(0, 0),
+      }),
+    ).toBe(1);
     expect(exitCodeFor('forward-all', { enqueued: 2, drain: drain(0, 1) })).toBe(1);
   });
 
@@ -27,7 +33,7 @@ describe('exitCodeFor', () => {
   });
 
   it('exits 0 for a clean drain, recoveries included', () => {
-    expect(exitCodeFor('backfill-pending', drain(0, 0))).toBe(0);
+    expect(exitCodeFor('backfill-pending', { scheduler: drain(0, 0), drain: drain(0, 0) })).toBe(0);
     expect(exitCodeFor('forward-all', { enqueued: 0, drain: drain(0, 0) })).toBe(0);
   });
 

@@ -214,11 +214,14 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
       ).toEqual([]);
     });
 
-    it('backfill-pending does not claim a scope that is running in the scheduler', async () => {
+    it('the forward drain claims only forward requests, never a scope running in the scheduler', async () => {
+      await add(ACCOUNT_2, 30); // bootstrap: the scheduler's
       await add(ACCOUNT_ID, 30, { status: 'running', lastHeartbeatAt: new Date() });
-      await add(ACCOUNT_ID, 20);
+      await add(ACCOUNT_ID, 20, { mode: 'forward' });
+      m.runForward.mockResolvedValue(RESULT);
       const summary = await processBackfillQueue({ sleep: shiftClock });
       expect(summary.processed).toBe(0);
+      expect(m.runForward).not.toHaveBeenCalled();
     });
 
     it('a hand-back keeps the place and leaves one pending row, even when the scope was queued again', async () => {

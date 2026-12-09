@@ -126,7 +126,13 @@ function sourceDeps(accountId: string): Partial<ScopeSourceDeps> {
           return { synthesized: [], candidates: [], stage3Failures: 0, snapshotWriteFailures: 0 };
         },
       };
-      return { sc: {}, plan: {}, date: day.date, files: [], batch } as unknown as OpenedDay;
+      return {
+        sc: {},
+        plan: { queuedRowIds: [`q-${accountId}-${day.date}`] },
+        date: day.date,
+        files: [],
+        batch,
+      } as unknown as OpenedDay;
     },
     checkDayGates: () => undefined,
     drainCommittedDay: async (_a, _sc, _plan, completeRun) => {

@@ -3,6 +3,7 @@
 import { writeFileSync } from 'node:fs';
 import { config } from '../config';
 import { withDbConnection } from '../limits';
+import { completeTakenOverDay, takeOverMergedDay } from '../drive/day-runs';
 import { prisma } from '../prisma';
 import { reconcileCandidates } from '../drive/insight-reconcile';
 import type { Attributor } from '../drive/structure';
@@ -151,8 +152,24 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
   let finalCursor: string | null = initialCursor;
   let bootstrapCompleted: boolean;
   const nextDay = plan.nextDay;
+  // A day the scheduler merged but never drained (D54: its run row carries
+  // the merged marker) is only drained: merging it again would write it twice.
+  const takeover =
+    nextDay && plan.queueMode && ctx.type === 'account'
+      ? await takeOverMergedDay(
+          { accountId: ctx.accountId, officeId: ctx.officeId, mode: 'bootstrap' },
+          nextDay.date,
+        )
+      : null;
   if (!nextDay) {
     bootstrapCompleted = await commitCaughtUp(args, sc, plan);
+  } else if (takeover) {
+    log(rule(`Drain: ${nextDay.date}  (merged by an earlier run; not merged again)`));
+    plan.queuedRowIds = takeover.rowIds;
+    ({ bootstrapCompleted } = await drainCommittedDay(args, sc, plan));
+    await completeTakenOverDay(takeover.runId);
+    scansDone = 1;
+    finalCursor = nextDay.date;
   } else {
     log(
       rule(

@@ -2,7 +2,7 @@
  * One pending request per scope is a unique index (gcp-universal-backend#368:
  * `drive_sync_runs_one_pending_per_scope`). Every path that creates a pending
  * row or flips one back to pending treats the violation as "already queued":
- * the hand-back, the stale reclaim, the legacy retry, the continuation and
+ * the hand-back, the stale reclaim, the forward drain's retry and
  * forward-all's enqueue. The DB is an in-memory stand-in that enforces the
  * index (and rolls a transaction back when it trips); the real index is
  * exercised in backfill-queue.pg.test.ts.
@@ -26,7 +26,7 @@ interface Row {
 }
 
 const db = vi.hoisted(() => ({ rows: [] as Row[], nextId: 0, claims: [] as string[] }));
-const m = vi.hoisted(() => ({ runBackfill: vi.fn(), authRequest: vi.fn() }));
+const m = vi.hoisted(() => ({ runForward: vi.fn() }));
 
 vi.mock('../../prisma', () => {
   const scopeKey = (r: { accountId: unknown; officeId?: unknown; mode?: unknown }) =>
@@ -140,18 +140,8 @@ vi.mock('../../prisma', () => {
   };
   return { prisma: client };
 });
-vi.mock('../../config', () => ({
-  config: { GCP_PROJECT_ID: 'p', GCP_REGION: 'r', DRIVE_SYNC_JOB_NAME: 'j' },
-}));
-vi.mock('../../forward/run', () => ({ runForward: vi.fn() }));
-vi.mock('../../backfill', () => ({ runBackfill: m.runBackfill }));
-vi.mock('google-auth-library', () => ({
-  GoogleAuth: class {
-    async getClient() {
-      return { request: m.authRequest };
-    }
-  },
-}));
+vi.mock('../../config', () => ({ config: {} }));
+vi.mock('../../forward/run', () => ({ runForward: m.runForward }));
 
 import {
   enqueueForwardRuns,
@@ -187,8 +177,7 @@ beforeEach(() => {
   db.rows = [];
   db.nextId = 0;
   db.claims = [];
-  m.runBackfill.mockReset();
-  m.authRequest.mockReset();
+  m.runForward.mockReset();
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -227,11 +216,11 @@ describe('one pending request per scope', () => {
     expect(db.rows.find((r) => r.id === 'stale-day')!.status).toBe('failed');
   });
 
-  it('a legacy retry whose scope is queued again is failed, not crashed', async () => {
-    addRow({ id: 'r1', status: 'pending', mode: 'bootstrap' });
+  it('a forward retry whose scope is queued again is failed, not crashed', async () => {
+    addRow({ id: 'r1', mode: 'forward' });
     db.claims.push('r1');
-    m.runBackfill.mockImplementation(async () => {
-      addRow({ id: 'click', requestedAt: new Date('2026-12-05') }); // queued meanwhile
+    m.runForward.mockImplementation(async () => {
+      addRow({ id: 'click', mode: 'forward', requestedAt: new Date('2026-12-05') });
       throw new Error('transient boom');
     });
 
@@ -240,21 +229,6 @@ describe('one pending request per scope', () => {
     expect(summary).toMatchObject({ processed: 1, retriedLater: 1 });
     expect(pending().map((r) => r.id)).toEqual(['click']);
     expect(db.rows.find((r) => r.id === 'r1')!.status).toBe('failed');
-  });
-
-  it('a continuation whose scope is already queued is not written twice, and no job is fired', async () => {
-    addRow({ id: 'r1', allRemaining: true });
-    db.claims.push('r1');
-    m.runBackfill.mockImplementation(async () => {
-      addRow({ id: 'click', requestedAt: new Date('2026-12-05') });
-      return { scansProcessed: 1, filesProcessed: 1, bootstrapCompleted: false, day: '2024-01-01' };
-    });
-
-    const summary = await processBackfillQueue({ sleep: async () => undefined });
-
-    expect(summary).toMatchObject({ completed: 1, failed: 0 });
-    expect(pending().map((r) => r.id)).toEqual(['click']);
-    expect(m.authRequest).not.toHaveBeenCalled();
   });
 
   it("forward-all's enqueue counts a scope queued meanwhile as in flight", async () => {

@@ -219,8 +219,8 @@ interface RunRow {
 let runs: Map<string, RunRow>;
 /** completeDayRun calls to fail before one succeeds. */
 let failCompletes: number;
-/** What takeOverMergedDay finds: a row id per day. */
-let mergedBefore: Map<string, string>;
+/** What takeOverMergedDay finds per day: the row and the queue rows its merge read. */
+let mergedBefore: Map<string, { runId: string; rowIds: string[] }>;
 
 function deps(): Partial<ScopeSourceDeps> {
   const runningOnly = (id: string, to: RunRow['status']) => {
@@ -237,13 +237,14 @@ function deps(): Partial<ScopeSourceDeps> {
       return id;
     },
     takeOverMergedDay: async (_req, day) => {
-      const id = mergedBefore.get(day) ?? null;
-      if (id) runs.set(id, { id, day, status: 'running', merged: true });
-      return id;
+      const m = mergedBefore.get(day);
+      if (!m) return null;
+      runs.set(m.runId, { id: m.runId, day, status: 'running', merged: true });
+      return { ...m, marker: `[merged] ${day} rows=${m.rowIds.join(',')}` };
     },
-    markDayMerged: async (id) => {
+    markDayMerged: async (id, day, rowIds) => {
       runs.get(id)!.merged = true;
-      return true;
+      return `[merged] ${day} rows=${rowIds.join(',')}`;
     },
     completeDayRun: async (id) => {
       if (failCompletes > 0) {
@@ -430,13 +431,63 @@ describe('BackfillScopeSource', () => {
 
   it('a day an earlier process merged is drained only (the marker, review 7)', async () => {
     queueDay('2024-03-02', ['a']);
-    mergedBefore.set('2024-03-02', 'old-run');
+    mergedBefore.set('2024-03-02', { runId: 'old-run', rowIds: ['row-2024-03-02'] });
     const src = new BackfillScopeSource(REQ, { deps: deps() });
     const day = await src.openNextDay();
     expect(day).toMatchObject({ date: '2024-03-02', runId: 'old-run', files: [] });
     await day!.merge();
     expect(m.merges).toEqual([]);
     expect(status('old-run')).toBe('completed');
+    expect(db.rows).toEqual([]);
+  });
+
+  it('a takeover drains only the rows that merge read; rows queued since open as a normal day (re-review B)', async () => {
+    queueDay('2024-03-02', ['a']);
+    // A drive linked later queued the same date after the merge.
+    db.rows.push({
+      id: 'row-new-drive',
+      accountDriveId: 'a',
+      day: new Date('2024-03-02T00:00:00Z'),
+      part: 1,
+      files: [file('late')],
+    });
+    mergedBefore.set('2024-03-02', { runId: 'old-run', rowIds: ['row-2024-03-02'] });
+    const src = new BackfillScopeSource(REQ, { deps: deps() });
+    const drainOnly = await src.openNextDay();
+    await drainOnly!.merge();
+    expect(m.merges).toEqual([]);
+    expect(db.rows.map((r) => r.id)).toEqual(['row-new-drive']);
+    // The rest of the date is read and merged as a normal day.
+    mergedBefore.clear();
+    const rest = await runDay(src);
+    expect(rest).toMatchObject({ date: '2024-03-02' });
+    expect(m.reads).toEqual(['2024-03-02:late']);
+    expect(m.merges).toHaveLength(1);
+    expect(db.rows).toEqual([]);
+  });
+
+  it('a drain failure after merge failures still gets its own retries (re-review C)', async () => {
+    queueDay('2024-03-02', ['a']);
+    m.stage3Failures.set('2024-03-02', 1);
+    const src = new BackfillScopeSource(REQ, { deps: deps(), maxDayAttempts: 3 });
+    for (let i = 0; i < 2; i++) {
+      const d = await src.openNextDay();
+      await d!.readFile(0);
+      expect(await src.onDayFailed(d!, await d!.merge().catch((e: unknown) => e))).toEqual({
+        retryAfterMs: expect.any(Number),
+      });
+    }
+    // The third merge succeeds; its drain fails once.
+    m.stage3Failures.clear();
+    db.failDrains = 1;
+    const d = await src.openNextDay();
+    await d!.readFile(0);
+    const err = await d!.merge().catch((e: unknown) => e);
+    expect(await src.onDayFailed(d!, err)).toEqual({ retryAfterMs: expect.any(Number) });
+    const retry = await src.openNextDay();
+    await retry!.merge();
+    expect(status(d!.runId)).toBe('completed');
+    expect(m.merges).toHaveLength(3);
     expect(db.rows).toEqual([]);
   });
 

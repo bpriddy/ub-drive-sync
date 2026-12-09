@@ -20,10 +20,11 @@ One-time per account. Walks **every file** currently in the account's
 Drive root, processes each file once on the calendar day of its
 **`modifiedTime`**, and stamps observations with that day.
 
-- Triggered by clicking **Backfill** in gub-admin's Data Sources page.
-- Chunked across Cloud Run Job executions — each chunk processes one
-  active day. A continuation chain self-triggers until the cursor catches
-  up to today.
+- Triggered by clicking **Backfill** in gub-admin's Data Sources page
+  (`backfill-pending`).
+- Runs on the scheduler (D54, below): one long-lived execution takes each
+  claimed scope's queued days one after another, oldest first, until its
+  queue is drained.
 - Sets `accounts.drive_bootstrap_completed_at` when complete. After that,
   forward sync takes over.
 
@@ -32,9 +33,9 @@ once, on the date of its most recent edit. Synthesis sees observations in
 temporal order — newer entries naturally supersede older ones in the
 status_markdown.
 
-**Why one day per chunk?** Cursor advancement is unambiguous, persist
-failures don't lose multi-day work, the chain mechanic is the same as
-forward sync (mode dispatch in the queue). Locked.
+**Why one day at a time?** Cursor advancement is unambiguous and a failed
+persist doesn't lose multi-day work: each day merges, then drains, before
+the scope's next day opens.
 
 ### Forward sync
 
@@ -117,17 +118,11 @@ For ONE chunk (one Cloud Run Job execution):
                           └──────────────┬───────────────────────────┘
                                          │
                           ┌──────────────▼───────────────────────────┐
-                          │ Queue: if allRemaining + not complete:   │
-                          │   - write continuation row               │
-                          │   - call Cloud Run Admin API to fire     │
-                          │     a fresh Job execution                │
-                          │ Otherwise: exit                          │
+                          │ Scheduler: the scope's next day opens    │
+                          │ (entity and structure re-loaded from the │
+                          │ DB), until its queue is drained          │
                           └──────────────────────────────────────────┘
 ```
-
-The chain continues until the cursor reaches today (or no more active
-days exist). Each continuation is a fresh Job execution that re-loads
-state from the DB, including the cache columns.
 
 ---
 
@@ -171,7 +166,7 @@ Queue of bootstrap + forward runs.
 | `account_id`              | UUID FK       |                                                                                                                                                                                                     |
 | `mode`                    | TEXT          | `'bootstrap'` \| `'forward'` (CHECK constraint enforced)                                                                                                                                            |
 | `status`                  | TEXT          | `'pending'` \| `'running'` \| `'completed'` \| `'failed'`                                                                                                                                           |
-| `requested_by`            | UUID FK staff | Human staff for operator clicks; system-staff UUID for continuation rows                                                                                                                            |
+| `requested_by`            | UUID FK staff | Human staff for operator clicks; system-staff UUID for scheduler day rows                                                                                                                           |
 | `requested_at`            | TIMESTAMPTZ   | When the row was written                                                                                                                                                                            |
 | `started_at`              | TIMESTAMPTZ   | When claim happened (status → running)                                                                                                                                                              |
 | `completed_at`            | TIMESTAMPTZ   | Terminal time                                                                                                                                                                                       |
@@ -375,50 +370,41 @@ The per-entity loop runs in parallel via `runWithConcurrency`
 
 ---
 
-## Continuation chain
+## The forward queue drain
 
-Chunking across Cloud Run Job executions is the Pattern-A standalone
-sync pattern (`project_standalone_job_pattern.md`). Each chunk:
+Forward requests (`mode = 'forward'`) still drain one by one in
+`processBackfillQueue` (`forward-all`, and `backfill-pending` after the
+scheduler), until forward sync moves onto the scheduler (D54 item E). Each:
 
-1. Claims a `pending` row via `SELECT ... FOR UPDATE SKIP LOCKED`.
-2. Stamps `last_heartbeat_at = now()` at claim time.
-3. Spawns a 5-min heartbeat ticker for liveness.
-4. Runs the engine for one day (bootstrap) / one Activity window (forward).
-5. On success:
-   - Updates `status = 'completed'`, `files_processed`, etc.
-   - If `all_remaining = true` AND not yet caught up: writes a fresh
-     `pending` row with the same mode, then calls Cloud Run Admin API to
-     fire a new Job execution.
-6. On transient failure (3 attempts max): re-pending with exponential
-   backoff.
-7. On terminal failure: `status = 'failed'` with error message.
+1. Claims a pending forward row via `SELECT ... FOR UPDATE SKIP LOCKED`
+   (never a scope that has a running row).
+2. Stamps `last_heartbeat_at = now()` at claim time and spawns a 5-min
+   heartbeat ticker.
+3. Runs one Activity window.
+4. On success: `status = 'completed'`. On a transient failure (3 attempts
+   max): back to pending with exponential backoff, retried in the same
+   execution. On a terminal failure: `status = 'failed'`.
 
 ### Crash recovery
 
-`reclaimStaleRunning` runs at the top of every Job invocation. Rows whose
-`last_heartbeat_at` is older than `STALE_RUNNING_MS = 15min` (3× the 5-min
-heartbeat interval) get reset to `pending`. Legacy rows without a
-heartbeat fall back to `started_at`.
+`reclaimStaleRunning` runs at the top of every execution (and every few
+minutes in the scheduler). A row whose `last_heartbeat_at` is older than
+`STALE_RUNNING_MS = 15min` (3× the 5-min heartbeat interval) is reclaimed: a
+request goes back to `pending`, a scheduler day row (its `day` set) fails.
+Legacy rows without a heartbeat fall back to `started_at`.
 
 Cancelling a stuck row from the gub-admin UI (the **✕** button)
 short-circuits this — operator forces the row to `failed` immediately so
 a new Backfill click can queue without waiting for stale-recovery.
-
-### Concurrency safety
-
-The Cloud Run Job has `--parallelism=1`, so only one Job execution per
-account at a time. The drain loop within an execution breaks after a
-continuation fires (`continuationFired = true`) to avoid racing the
-cold-started successor for the row it just wrote.
 
 ## Scheduler mode (D54, ub-drive-sync#115)
 
 `main.js scheduler` is the backfill as ONE long-lived execution: it claims
 every pending `bootstrap` request and runs each scope's queue (D53) to its
 end in this process, many scopes at once, through the scheduler
-(`src/sched/core.ts`). There is no continuation chain and no
-`MAX_REQUESTS_PER_INVOCATION`. `backfill-pending` is unchanged and stays the
-one-day-per-row path for one release.
+(`src/sched/core.ts`). `backfill-pending` (gub-admin's Backfill button) runs
+the same scheduler for the bootstrap requests, then drains the forward
+requests. The one-day-per-row continuation chain is gone.
 
 - **Listing.** A claimed scope first lists the drives that have no queue
   yet (H's page-by-page listing; at most 2 scopes list at once), before it
@@ -438,7 +424,7 @@ one-day-per-row path for one release.
 - **Claims.** Rows are claimed in batches (`claimPendingRequests`: SKIP
   LOCKED, oldest first, one per scope, never a scope that already has a
   running row, never a day row) while fewer than `MAX_OPEN_SCOPES` scopes
-  are open. `backfill-pending`'s claim skips a running scope too. One
+  are open. The forward drain's claim skips a running scope too. One
   `updateMany` heartbeats every held row every 5 min. Stale rows are still
   reclaimed after 15 min: a stale day row fails, a stale request goes back
   to pending. With nothing claimed and nothing running for
@@ -448,15 +434,19 @@ one-day-per-row path for one release.
   allows one pending request per scope and mode. Every path that queues a
   row treats a violation as "already queued": a hand-back cancels its own
   request and gives the queued one its place in line, the stale reclaim and
-  the legacy retry fail their row with a note, the continuation and the
-  forward-all enqueue skip.
+  the forward retry fail their row with a note, and the forward-all enqueue
+  skips.
 - **Failures.** A day that fails before its merge wrote (a read, the merge
   or a gate) is retried after 60 s, then 120 s, as the same day on the same
   row (it was never drained). Once the merge has written, the row is marked
-  merged (the first line of its `log_summary` is `[merged] <day>`; no
-  schema change) before the drain; a failed drain is retried as the drain
-  only, in the process from the plan it kept, or after a crash from the
-  marker (`takeOverMergedDay`). A crash in the middle of a merge still
+  merged before the drain: the first line of its `log_summary` is
+  `[merged] <day> rows=<queue row ids>` (no schema change;
+  `src/drive/day-runs.ts`). A failed drain is retried as the drain only,
+  with its own retries, in the process from the plan it kept, or after a
+  crash from the marker (`takeOverMergedDay`, also honoured by the CLI
+  `runBackfill`). Only the scope's latest row for the date counts, and only
+  its named queue rows still queued are drained: rows queued for that date
+  later (a drive linked since) open as a normal day. A crash in the middle of a merge still
   merges the day again, as the one-day path does. A failed open (the DB,
   the structure) is retried the same way. After 3 attempts the rows fail
   and the scope stops; others carry on. The exit code is 1 when any scope
@@ -478,9 +468,9 @@ one-day-per-row path for one release.
   merges first. DB writes hold one of `DB_CONNECTION_LIMIT` connections;
   the persist and drain transactions wait up to `PERSIST_TX_MAX_WAIT_MS`.
   `DRIVE_CALLS_PER_SEC` and `DRIVE_INFLIGHT_INITIAL` set the process's Drive
-  limiter for every mode, so they also apply to `backfill-pending` (and
-  forward sync) when it runs with the same environment; only the scheduler
-  adapts the in-flight cap.
+  limiter for every mode, so they also apply to the forward drain and other
+  modes run with the same environment; only the scheduler adapts the
+  in-flight cap.
 - **Ideas.** An account's idea merges run under a per-account lock, the
   Gemini match included (match-then-create must be atomic across its
   offices), so one account's merges queue behind one another.
@@ -600,9 +590,9 @@ src/drive/
   status-synthesis.ts           Per-entity synthesis prompt assembly
                                 (status_synthesis_v1), quad-output
                                 parsing, at-a-glance rendering.
-  backfill-queue.ts             Queue logic: claim, drain, continuation,
-                                heartbeat ticker, scheduleContinuation
-                                via Cloud Run Admin API.
+  backfill-queue.ts             Queue logic: the scheduler's claims, hand-
+                                back and day rows; the forward drain.
+  day-runs.ts                   The merged marker on a day's run row.
   orchestrator.ts               Older sync orchestrator (Drive Sync v1
                                 pre-Pattern-A days). Updates drive_last_run_at.
   traversal.ts                  gatherFilesAuto, traverseFolder. Used by
@@ -618,7 +608,7 @@ src/config.ts                   Env-driven config. Includes
 src/main.ts                     Job entry point. Modes:
                                 'poll' | 'run-full-sync' | 'continue' |
                                 'cron' | 'notify' | 'sweep-expired' |
-                                'backfill-pending' |
+                                'backfill-pending' | 'scheduler' |
                                 'merge-campaign-dupes' | 'clear-account' |
                                 'extract-ideas' | 'derive-pieces'.
                                 Dispatch in main().
@@ -690,17 +680,17 @@ Environment variables consumed at runtime by gub-drive-sync. Defined in
 | `DOWNLOAD_HEAVY_BYTES`                                  | 52428800 (50MiB)   | A file at or above this size, or of unknown size, runs alone. Must not exceed `DOWNLOAD_INFLIGHT_BYTES` (boot fails otherwise).                                     |
 | `NATIVE_MAX_CHARS`                                      | 2000000            | Google-native Docs/Sheets/Slides have no byte size to check, so their walked text is capped instead: over it the file is skipped (`too_many_chars`), not truncated. |
 | `SYNTH_CONCURRENCY`                                     | 8                  | Per-entity worker pool size for distill+synth.                                                                                                                      |
-| `GCP_PROJECT_ID` / `GCP_REGION` / `DRIVE_SYNC_JOB_NAME` | —                  | Required for `scheduleContinuation` to fire fresh Job executions.                                                                                                   |
+| `GCP_PROJECT_ID` / `GCP_REGION` / `DRIVE_SYNC_JOB_NAME` | —                  | Required for the v1 runner's `scheduleContinuation` (runner.ts).                                                                                                    |
 
 Cloud Run Job resource limits (terraform / cloudbuild yaml):
 
-| Setting          | Value        | Why                                                                                                          |
-| ---------------- | ------------ | ------------------------------------------------------------------------------------------------------------ |
-| `--memory`       | 2Gi          | OOM'd at 1Gi on the largest account's day-buckets. The `[mem]` heap watcher logs every 30s for diagnostics.  |
-| `--cpu`          | 1            | I/O-bound (Drive + Gemini). 1 CPU is enough.                                                                 |
-| `--task-timeout` | 86400s (24h) | Conservative cap; individual chunks aim for ~5-45 min.                                                       |
-| `--parallelism`  | 1            | One execution per Job at a time. Continuation chains chunks; in-execution synth is parallel via worker pool. |
-| `--max-retries`  | 0            | Engine + queue handle retries via the `attempts` column. Job-level retry would double up.                    |
+| Setting          | Value        | Why                                                                                                         |
+| ---------------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
+| `--memory`       | 2Gi          | OOM'd at 1Gi on the largest account's day-buckets. The `[mem]` heap watcher logs every 30s for diagnostics. |
+| `--cpu`          | 1            | I/O-bound (Drive + Gemini). 1 CPU is enough.                                                                |
+| `--task-timeout` | 86400s (24h) | Conservative cap; individual chunks aim for ~5-45 min.                                                      |
+| `--parallelism`  | 1            | One execution per Job at a time. The scheduler runs many scopes in it; only one scheduler runs at a time.   |
+| `--max-retries`  | 0            | Engine + queue handle retries via the `attempts` column. Job-level retry would double up.                   |
 
 ---
 

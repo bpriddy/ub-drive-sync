@@ -32,6 +32,8 @@ const db = vi.hoisted(() => ({
   rows: [] as Row[],
   drives: new Map<string, Record<string, unknown>>(),
   nextId: 0,
+  mergedRun: null as null | { id: string; status: string; logSummary: string },
+  completedRuns: [] as string[],
 }));
 
 const m = vi.hoisted(() => ({
@@ -50,9 +52,10 @@ vi.mock('../../prisma', () => {
       : (where.accountDriveId?.in ?? []).includes(r.accountDriveId);
   const table = {
     findMany: async (q: {
-      where: { accountDriveId: { in: string[] }; day?: Date };
+      where: { accountDriveId?: { in: string[] }; day?: Date; id?: { in: string[] } };
       distinct?: string[];
     }) => {
+      if (q.where.id) return db.rows.filter((r) => q.where.id!.in.includes(r.id));
       let rows = db.rows.filter(inDrives(q.where));
       if (q.where.day) rows = rows.filter((r) => r.day.getTime() === q.where.day!.getTime());
       rows.sort((a, b) => a.accountDriveId.localeCompare(b.accountDriveId) || a.part - b.part);
@@ -98,6 +101,15 @@ vi.mock('../../prisma', () => {
   });
   const client = {
     campaignPiece: { findMany: async () => [] },
+    // A day the scheduler merged but never drained (D54), when a test sets one.
+    driveSyncRun: {
+      findFirst: async () => db.mergedRun,
+      update: async () => ({}),
+      updateMany: async () => {
+        db.completedRuns.push(db.mergedRun!.id);
+        return { count: 1 };
+      },
+    },
     accountDriveBackfillFileList: table,
     accountDrive: {
       findUnique: driveLine,
@@ -232,6 +244,8 @@ beforeEach(() => {
   db.rows = [];
   db.drives = new Map();
   db.nextId = 0;
+  db.mergedRun = null;
+  db.completedRuns = [];
   filesByFolder = {};
   m.gatherFilesAuto.mockImplementation(async (folderId: string) => filesByFolder[folderId] ?? []);
   m.driveStartTime.mockResolvedValue('2015-01-01T00:00:00.000Z');
@@ -372,6 +386,39 @@ describe('two drives of one office, one timeline, on the queue', () => {
     expect(scanned()).toEqual([{ day: '2024-03-02', ids: ['a1'] }]);
     expect(queued('a')).toEqual(['2024-03-03']);
     expect(driveState('a').line).toBe(TODAY);
+  });
+
+  it('a day the scheduler merged but never drained is only drained (D54 marker)', async () => {
+    const a = drive('a', { backfillLine: '2026-01-01' });
+    db.rows.push(
+      {
+        id: 'merged-row',
+        accountDriveId: 'a',
+        day: new Date('2024-03-02T00:00:00Z'),
+        part: 0,
+        files: [file('a1', '2024-03-02')],
+      },
+      {
+        id: 'later-row', // queued for the date after the merge (a drive linked later)
+        accountDriveId: 'a',
+        day: new Date('2024-03-02T00:00:00Z'),
+        part: 1,
+        files: [file('a9', '2024-03-02')],
+      },
+    );
+    db.mergedRun = {
+      id: 'old-day-run',
+      status: 'failed',
+      logSummary: '[merged] 2024-03-02 rows=merged-row\nthe drain failed',
+    };
+    m.loadEntity.mockResolvedValue(ctxWith([a]));
+
+    const result = await runBackfill(ARGS);
+
+    expect(m.processBatch).not.toHaveBeenCalled();
+    expect(db.rows.map((r) => r.id)).toEqual(['later-row']);
+    expect(db.completedRuns).toEqual(['old-day-run']);
+    expect(result).toMatchObject({ day: '2024-03-02', scansProcessed: 1 });
   });
 
   it('a dryrun writes no queue and walks the drive in memory', async () => {
