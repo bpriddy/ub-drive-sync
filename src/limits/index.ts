@@ -17,6 +17,7 @@
  */
 import { availableParallelism } from 'node:os';
 import { config, type Config } from '../config';
+import { currentPriority } from '../sched/context';
 import type { LimitsObserver } from '../sched/types';
 import { Aimd } from './aimd';
 import { CapacityCounter } from './counter';
@@ -65,8 +66,42 @@ export function limitsConfigFromEnv(): LimitsConfig {
   };
 }
 
+/**
+ * The observer installed by the scheduler (setLimitsObserver). The limits are
+ * built once, lazily, so they report through this forwarder: an observer set
+ * after they were built still sees every event from then on.
+ */
+let installedObserver: LimitsObserver | undefined;
+
+function forwardTo(own: LimitsObserver | undefined): LimitsObserver {
+  const each = (fn: (o: LimitsObserver) => void): void => {
+    if (own) fn(own);
+    if (installedObserver) fn(installedObserver);
+  };
+  return {
+    acquired: (r, waitedMs, units, p) => each((o) => o.acquired(r, waitedMs, units, p)),
+    released: (r, units) => each((o) => o.released(r, units)),
+    capacityChanged: (r, cap, reason) => each((o) => o.capacityChanged(r, cap, reason)),
+  };
+}
+
+const sharedObserver = forwardTo(undefined);
+
+/**
+ * The observer for a limit built outside this module (the Drive limiter): it
+ * reports to whatever setLimitsObserver installed.
+ */
+export function limitsObserver(): LimitsObserver {
+  return sharedObserver;
+}
+
+/** Route every limit's events to `obs` (the scheduler's metrics); undefined detaches. */
+export function setLimitsObserver(obs: LimitsObserver | undefined): void {
+  installedObserver = obs;
+}
+
 function buildLimits(o: LimitsConfig): Limits {
-  const obs = o.observer;
+  const obs = forwardTo(o.observer);
   const geminiAimd = new Aimd({
     name: 'gemini',
     initial: o.geminiInitial,
@@ -100,6 +135,20 @@ let processLimits: Limits | undefined;
 export function limits(): Limits {
   processLimits ??= buildLimits(limitsConfigFromEnv());
   return processLimits;
+}
+
+/**
+ * Hold one of the shared DB connections around a write (D54): `fn` should be
+ * the write itself, never a wait on Gemini or Drive, so the counter tracks the
+ * Prisma pool. A merge is served first.
+ */
+export async function withDbConnection<T>(fn: () => Promise<T>): Promise<T> {
+  const release = await limits().db.acquire(1, currentPriority());
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
 /**

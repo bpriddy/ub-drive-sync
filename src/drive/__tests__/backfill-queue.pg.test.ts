@@ -26,10 +26,11 @@ vi.mock('../../forward/run', () => ({ runForward: m.runForward }));
 vi.mock('../../backfill', () => ({ runBackfill: vi.fn() }));
 
 import { prisma } from '../../prisma';
-import { processBackfillQueue } from '../backfill-queue';
+import { claimPendingRequests, processBackfillQueue, resolveScopeFilter } from '../backfill-queue';
 
 const STAFF_ID = '00000000-0000-4000-a000-0000000000a1';
 const ACCOUNT_ID = '00000000-0000-4000-a000-0000000000b1';
+const ACCOUNT_2 = '00000000-0000-4000-a000-0000000000b2';
 
 const RESULT = {
   scansProcessed: 1,
@@ -67,6 +68,11 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
     await prisma.account.upsert({
       where: { id: ACCOUNT_ID },
       create: { id: ACCOUNT_ID, name: 'Queue Test Account' },
+      update: {},
+    });
+    await prisma.account.upsert({
+      where: { id: ACCOUNT_2 },
+      create: { id: ACCOUNT_2, name: 'Queue Test Account 2' },
       update: {},
     });
   });
@@ -128,5 +134,57 @@ describe.skipIf(!PG_URL)('backfill queue drain against Postgres', () => {
     const summary = await processBackfillQueue({ sleep });
     expect(summary).toMatchObject({ processed: 0, backoffWaitMs: 0 });
     expect(sleep).not.toHaveBeenCalled();
+  });
+
+  describe('the scheduler claim (D54)', () => {
+    const add = (accountId: string, minutesAgo: number, over: Record<string, unknown> = {}) =>
+      prisma.driveSyncRun.create({
+        data: {
+          accountId,
+          mode: 'bootstrap',
+          requestedBy: STAFF_ID,
+          requestedAt: new Date(Date.now() - minutesAgo * 60_000),
+          ...over,
+        },
+      });
+
+    it('claims due rows oldest first, one per scope, skipping scopes already running', async () => {
+      const a1 = await add(ACCOUNT_ID, 30);
+      await add(ACCOUNT_ID, 20); // the same scope, later: waits
+      const b = await add(ACCOUNT_2, 10);
+      await add(ACCOUNT_2, 40, { nextAttemptAt: new Date(Date.now() + 60_000) }); // backing off
+      await add(ACCOUNT_2, 50, { mode: 'forward' });
+
+      const claimed = await claimPendingRequests({ mode: 'bootstrap', limit: 10 });
+      expect(claimed.map((c) => c.id)).toEqual([a1.id, b.id]);
+      expect(claimed[0]).toMatchObject({ attempts: 1, accountId: ACCOUNT_ID, officeId: null });
+
+      // Both scopes now have a running row: nothing more is claimable.
+      expect(await claimPendingRequests({ mode: 'bootstrap', limit: 10 })).toEqual([]);
+    });
+
+    it('honours the limit, the excluded ids and the scope filter', async () => {
+      const a = await add(ACCOUNT_ID, 30);
+      const b = await add(ACCOUNT_2, 20);
+      expect(
+        (await claimPendingRequests({ mode: 'bootstrap', limit: 5, excludeIds: [a.id] })).map(
+          (c) => c.id,
+        ),
+      ).toEqual([b.id]);
+      await prisma.driveSyncRun.deleteMany({});
+      const c = await add(ACCOUNT_ID, 30);
+      await add(ACCOUNT_2, 20);
+      const filter = await resolveScopeFilter([ACCOUNT_ID]);
+      expect(filter).toEqual({ accountIds: [ACCOUNT_ID], scopes: [] });
+      const claimed = await claimPendingRequests({ mode: 'bootstrap', limit: 5, filter });
+      expect(claimed.map((r) => r.id)).toEqual([c.id]);
+      expect(
+        await claimPendingRequests({
+          mode: 'bootstrap',
+          limit: 5,
+          filter: { accountIds: [], scopes: [{ accountId: ACCOUNT_ID, officeId: null }] },
+        }),
+      ).toEqual([]);
+    });
   });
 });

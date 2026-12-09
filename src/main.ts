@@ -19,6 +19,12 @@
  *                                                    forward rows drain the
  *                                                    Activity window and
  *                                                    PROPOSE for review)
+ *   scheduler                → runScheduler (D54: one long-lived execution
+ *                                             claims every pending backfill
+ *                                             request and runs each scope's
+ *                                             queue through the scheduler;
+ *                                             trial controls from SCHED_* env,
+ *                                             see docs/drive-sync.md)
  *   seed-edit-stats          → seedEditStats (one-shot ~1y historical
  *     [--account-id X]         drive_edit_stats seed; stats only)
  *   refresh-snapshots        → refreshFileSnapshots (operator gcloud; one-
@@ -36,7 +42,7 @@
  *
  * Every work mode runs the reaper first — same self-heal as the original
  * router. Exit code: 0 success / 1 fatal, or a queue drain
- * (backfill-pending, forward-all) that left a row failed or still
+ * (backfill-pending, forward-all, scheduler) that left a row failed or still
  * re-queued — see exit-code.ts. Cloud Run Jobs marks the execution failed
  * on non-zero, surfacing in the job history without any extra monitoring
  * surface.
@@ -55,6 +61,7 @@ import {
   startFullSync,
 } from './drive/runner';
 import { processBackfillQueue } from './drive/backfill-queue';
+import { runScheduler } from './sched/run-scheduler';
 import { DRIVE_SYNC_SYSTEM_STAFF_ID } from './drive/heal';
 import { parseSeedEditStatsArgs, seedEditStats } from './forward/seed';
 import { parseRefreshSnapshotsArgs, refreshFileSnapshots } from './drive/snapshot-refresh';
@@ -74,6 +81,7 @@ type Mode =
   | 'notify'
   | 'sweep-expired'
   | 'backfill-pending'
+  | 'scheduler'
   | 'merge-campaign-dupes'
   | 'clear-account'
   | 'extract-ideas'
@@ -90,6 +98,7 @@ const ALL_MODES: readonly Mode[] = [
   'notify',
   'sweep-expired',
   'backfill-pending',
+  'scheduler',
   'merge-campaign-dupes',
   'clear-account',
   'extract-ideas',
@@ -407,6 +416,31 @@ async function runMode(args: ParsedArgs): Promise<Record<string, unknown>> {
       // entry (rows stuck in 'running' for >60min).
       const result = await processBackfillQueue();
       return result as unknown as Record<string, unknown>;
+    }
+
+    case 'scheduler': {
+      // D54 (ub-drive-sync#115): the backfill on the scheduler. Cloud Run
+      // passes only the mode, so the trial's controls are env vars. SIGTERM
+      // (a cancel or the task timeout) stops it: no new work, and every
+      // scope still open goes back to pending at its place in line.
+      const stop = new AbortController();
+      const onTerm = (): void => stop.abort();
+      process.once('SIGTERM', onTerm);
+      process.once('SIGINT', onTerm);
+      try {
+        const result = await runScheduler({
+          scopeFilter: config.SCHED_SCOPE_FILTER,
+          maxDays: config.SCHED_MAX_DAYS,
+          stopAfterFullDays: config.SCHED_STOP_AFTER_FULL_DAYS,
+          fullDayMinFiles: config.SCHED_FULL_DAY_MIN_FILES,
+          idleExitMs: config.SCHED_IDLE_EXIT_MS,
+          signal: stop.signal,
+        });
+        return result as unknown as Record<string, unknown>;
+      } finally {
+        process.off('SIGTERM', onTerm);
+        process.off('SIGINT', onTerm);
+      }
     }
 
     case 'forward-all': {

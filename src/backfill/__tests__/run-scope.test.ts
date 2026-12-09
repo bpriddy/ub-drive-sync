@@ -66,7 +66,7 @@ vi.mock('../../prisma', () => {
       }
       return rows;
     },
-    findFirst: async (q: { where: { accountDriveId: { in: string[] } } }) =>
+    findFirst: async (q: { where: { accountDriveId: { in: string[] } | string } }) =>
       db.rows.filter(inDrives(q.where)).sort((a, b) => a.day.getTime() - b.day.getTime())[0] ??
       null,
     aggregate: async (q: { where: { accountDriveId: { in: string[] } } }) => {
@@ -81,14 +81,27 @@ vi.mock('../../prisma', () => {
     createMany: async (q: { data: Array<Omit<Row, 'id'>> }) => {
       for (const r of q.data) db.rows.push({ ...r, id: `row-${db.nextId++}` });
     },
-    deleteMany: async (q: { where: { id: { in: string[] } } }) => {
-      db.rows = db.rows.filter((r) => !q.where.id.in.includes(r.id));
+    deleteMany: async (q: {
+      where: { id?: { in: string[] }; accountDriveId?: string; accountDrive?: unknown };
+    }) => {
+      const before = db.rows.length;
+      if (q.where.id) db.rows = db.rows.filter((r) => !q.where.id!.in.includes(r.id));
+      // discardPartialQueue: only while the drive has no line.
+      else if (!db.drives.get(q.where.accountDriveId!)?.['backfillLine']) {
+        db.rows = db.rows.filter((r) => r.accountDriveId !== q.where.accountDriveId);
+      }
+      return { count: before - db.rows.length };
     },
   };
+  const driveLine = async (q: { where: { id: string } }) => ({
+    backfillLine: (db.drives.get(q.where.id)?.['backfillLine'] as Date | undefined) ?? null,
+  });
   const client = {
     campaignPiece: { findMany: async () => [] },
     accountDriveBackfillFileList: table,
     accountDrive: {
+      findUnique: driveLine,
+      findUniqueOrThrow: driveLine,
       update: async (q: { where: { id: string }; data: Record<string, unknown> }) => {
         db.drives.set(q.where.id, { ...(db.drives.get(q.where.id) ?? {}), ...q.data });
       },
@@ -101,6 +114,10 @@ vi.mock('../entity', () => ({ loadEntity: m.loadEntity }));
 vi.mock('../discovery', () => ({
   gatherFilesAuto: m.gatherFilesAuto,
   gatherFilesRecursive: vi.fn(),
+  // The queue's listing (D54 H): the same files, as one page.
+  gatherFilePagesAuto: async function* (folderId: string, label: string) {
+    yield await m.gatherFilesAuto(folderId, label, false);
+  },
 }));
 vi.mock('../../drive/client', () => ({ driveStartTime: m.driveStartTime }));
 vi.mock('../structure-stage', () => ({ resolveAccountStructure: m.resolveAccountStructure }));
@@ -336,6 +353,25 @@ describe('two drives of one office, one timeline, on the queue', () => {
 
     expect(queued('a')).toEqual(['2024-03-02', '2024-03-03']);
     expect(driveState('a').cursor).toBeNull();
+  });
+
+  it('a partial queue (rows, no line) is discarded and the drive listed again (D54 H)', async () => {
+    db.rows.push({
+      id: 'partial',
+      accountDriveId: 'a',
+      day: new Date('2024-03-01T00:00:00Z'),
+      part: 0,
+      files: [file('stale', '2024-03-01')],
+    });
+    filesByFolder = { 'folder-a': [file('a1', '2024-03-02'), file('a2', '2024-03-03')] };
+    m.loadEntity.mockResolvedValue(ctxWith([drive('a')]));
+
+    await runBackfill(ARGS);
+
+    expect(m.gatherFilesAuto.mock.calls.map((c) => c[0])).toEqual(['folder-a']);
+    expect(scanned()).toEqual([{ day: '2024-03-02', ids: ['a1'] }]);
+    expect(queued('a')).toEqual(['2024-03-03']);
+    expect(driveState('a').line).toBe(TODAY);
   });
 
   it('a dryrun writes no queue and walks the drive in memory', async () => {

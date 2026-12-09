@@ -17,6 +17,15 @@ describe('exitCodeFor', () => {
     expect(exitCodeFor('forward-all', { enqueued: 2, drain: drain(0, 1) })).toBe(1);
   });
 
+  it('the scheduler exits 1 when a scope failed, 0 when scopes were only handed back', () => {
+    expect(exitCodeFor('scheduler', { failed: 1, requeuedAtExit: 0, released: 0 })).toBe(1);
+    expect(exitCodeFor('scheduler', { failed: 0, requeuedAtExit: 0, released: 3 })).toBe(0);
+    expect(drainCountsFor('scheduler', { failed: 2, requeuedAtExit: 0 })).toEqual({
+      failed: 2,
+      requeuedAtExit: 0,
+    });
+  });
+
   it('exits 0 for a clean drain, recoveries included', () => {
     expect(exitCodeFor('backfill-pending', drain(0, 0))).toBe(0);
     expect(exitCodeFor('forward-all', { enqueued: 0, drain: drain(0, 0) })).toBe(0);

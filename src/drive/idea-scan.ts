@@ -57,6 +57,45 @@ export interface IdeaScanContext {
   stats: IdeaScanStats;
   /** Lazy per-scan cache of the account's ideas; advanced in memory. */
   known: KnownIdea[] | null;
+  /**
+   * The account's idea generation `known` was loaded at (see
+   * withAccountIdeas). Another scope's write moves the generation on and the
+   * cache is reloaded before the next merge.
+   */
+  knownGen?: number;
+}
+
+// ── One idea writer per account (D54) ───────────────────────────────────────
+//
+// Ideas are one pool per account across its offices (D48), and the scheduler
+// runs an account's office scopes at the same time. Two merges of one
+// account could each miss the other's new idea and create it twice, so every
+// merge of an account runs under the account's lock, and a cache loaded
+// before another scope wrote is reloaded. Within one scope the accept chain
+// already runs merges one at a time.
+
+const accountLocks = new Map<string, Promise<void>>();
+const accountGen = new Map<string, number>();
+
+/** The lock key: the account, which every office's scope shares. */
+function ideaAccountKey(ctx: IdeaScanContext): string {
+  return ctx.accountId ?? `folder:${ctx.accountExternalId}`;
+}
+
+/** Run `fn` holding the account's idea lock; locks of other accounts don't wait. */
+export async function withAccountIdeas<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = accountLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((r) => (release = r));
+  const tail = prev.then(() => mine);
+  accountLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (accountLocks.get(key) === tail) accountLocks.delete(key);
+  }
 }
 
 export function createIdeaScanContext(args: {
@@ -131,7 +170,26 @@ export async function mergeIdeaCandidates(
   },
 ): Promise<void> {
   if (args.ideas.length === 0) return;
+  const key = ideaAccountKey(ctx);
+  await withAccountIdeas(key, async () => {
+    const gen = accountGen.get(key) ?? 0;
+    // Another scope of the account wrote ideas since this cache was loaded.
+    if (ctx.known !== null && ctx.knownGen !== gen) ctx.known = null;
+    ctx.knownGen = gen;
+    const wrote = await mergeUnderLock(ctx, args);
+    if (wrote) {
+      accountGen.set(key, gen + 1);
+      ctx.knownGen = gen + 1;
+    }
+  });
+}
 
+/** mergeIdeaCandidates' body, under the account's lock. Resolves true when it wrote. */
+async function mergeUnderLock(
+  ctx: IdeaScanContext,
+  args: Parameters<typeof mergeIdeaCandidates>[1],
+): Promise<boolean> {
+  let wrote = false;
   try {
     if (ctx.known === null) {
       ctx.known = (
@@ -195,6 +253,7 @@ export async function mergeIdeaCandidates(
         }
         target.facets = mergedFacets; // advance the in-memory memory
         ctx.stats.ideasUpdated += 1;
+        wrote = wrote || ctx.apply;
       } else {
         let newId = `dryrun:${ctx.stats.ideasCreated}`;
         if (ctx.apply) {
@@ -220,6 +279,7 @@ export async function mergeIdeaCandidates(
             return c;
           });
           newId = created.id;
+          wrote = true;
         }
         ctx.known.push({ id: newId, name: idea.name, facets: mergedFacets });
         ctx.stats.ideasCreated += 1;
@@ -227,9 +287,12 @@ export async function mergeIdeaCandidates(
     }
   } catch (err) {
     ctx.stats.ideaErrors += 1;
+    // A failed write may have half-landed: have the next merge reload.
+    wrote = wrote || ctx.apply;
     logger.warn(
       { err, fileId: args.file.id, fileName: args.file.name },
       '[drive.idea-scan] idea merge failed for file — observations unaffected',
     );
   }
+  return wrote;
 }

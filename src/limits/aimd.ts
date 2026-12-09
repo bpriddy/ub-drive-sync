@@ -9,6 +9,11 @@
  *
  * Only successes and rate limits move it; other failures (5xx, timeouts) say
  * nothing about the quota and leave it alone.
+ *
+ * A burst of calls in flight that all hit the limit at once is one signal,
+ * not many: after a halving, further rate limits within `cooldownMs` only
+ * restart the success run, so twenty simultaneous 429s halve once, not
+ * twenty times.
  */
 import { logger } from '../logger';
 import type { LimitsObserver, ResourceName } from '../sched/types';
@@ -20,7 +25,13 @@ export interface AimdOptions {
   max: number;
   successesPerStep: number;
   obs?: LimitsObserver | undefined;
+  /** At most one halving per this window (default DEFAULT_COOLDOWN_MS); 0 halves on every rate limit. */
+  cooldownMs?: number;
+  now?: () => number;
 }
+
+/** A burst of 429s from calls already in flight lands well within this. */
+export const DEFAULT_COOLDOWN_MS = 5_000;
 
 export class Aimd {
   readonly name: ResourceName;
@@ -29,6 +40,9 @@ export class Aimd {
   private readonly max: number;
   private readonly successesPerStep: number;
   private readonly obs: LimitsObserver | undefined;
+  private readonly cooldownMs: number;
+  private readonly now: () => number;
+  private lastHalvedAt = -Infinity;
   private run = 0;
   private readonly subscribers = new Set<(n: number) => void>();
 
@@ -54,6 +68,8 @@ export class Aimd {
     this.max = o.max;
     this.successesPerStep = o.successesPerStep;
     this.obs = o.obs;
+    this.cooldownMs = o.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+    this.now = o.now ?? Date.now;
   }
 
   get value(): number {
@@ -69,6 +85,9 @@ export class Aimd {
 
   onRateLimited(): void {
     this.run = 0;
+    const t = this.now();
+    if (t - this.lastHalvedAt < this.cooldownMs) return;
+    this.lastHalvedAt = t;
     const next = Math.max(this.min, Math.floor(this.current / 2));
     if (next !== this.current) this.set(next, 'rate-limited');
   }

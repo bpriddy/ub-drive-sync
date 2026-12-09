@@ -14,9 +14,17 @@ import { gatherFilesAuto, gatherFilesRecursive } from './discovery';
 import { groupFilesByDate, type DayBucket } from './days';
 import { persistDriveCursor, type ScopeDrive } from '../drive/scope';
 import { driveStartTime } from '../drive/client';
-import { drainDay, drivesWithQueue, nextQueuedDay, queueSpan, writeQueue } from './queue';
-import type { CampaignNameDirectory } from '../scan/batch-types';
-import { processBatch } from '../scan/process-batch';
+import {
+  discardPartialQueue,
+  drainDay,
+  drivesWithQueue,
+  isPartialQueue,
+  nextQueuedDay,
+  queueSpan,
+} from './queue';
+import { listAndQueueDrive } from './queue-listing';
+import type { BatchOutcome, CampaignNameDirectory, EntityCtx } from '../scan/batch-types';
+import { openDayBatch, processBatch, type DayBatch } from '../scan/process-batch';
 import { runStructureOnly } from './structure-mode';
 import { resolveAccountStructure } from './structure-stage';
 
@@ -96,6 +104,143 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
   log('');
   log(rule(args.dryrun ? 'Backfill (dryrun — no DB writes)' : 'Backfill'));
 
+  const entity = await loadScopeEntity(args);
+  const { ctx } = entity;
+
+  // ── Stage 1: structure-only mode ──────────────────────────────────────────
+  // Resolve + print the entity map, then exit. No file extraction. This is
+  // the isolated validation surface for the structure read — eyeball the
+  // map against the real tree before any of it drives attribution.
+  if (args.structureOnly) {
+    log('');
+    log(rule('Structure resolution (Stage 1 — map only, no extraction)'));
+    await runStructureOnly(ctx);
+    return { ...emptyResult(), structureOnlyMode: true };
+  }
+
+  log(`  Sort: createdTime ${args.newestFirst ? 'DESC (newest first)' : 'ASC (oldest first)'}`);
+  log('');
+
+  const sc = await loadScopeStructure(args, entity);
+  const plan = await prepareScope(args, sc);
+  logPersistMode(args);
+
+  // ── One-day scan ─────────────────────────────────────────────────────────
+  //
+  // Locked invariant: **one scan = one active day of file CRUD**. Each
+  // invocation scans the oldest pending day, processes its files, records the
+  // day, and returns. Walking N days = N invocations — the queue chains
+  // continuations one row at a time via backfill-queue.ts; CLI users loop
+  // manually. (The scheduler mode, D54, runs a scope's days one after
+  // another in one process through the same steps: openQueuedDay, the day's
+  // reads and merge, then commitDay.)
+  //
+  // Why one-day-per-scan:
+  //   - cursor advancement is unambiguous (scansProcessed ∈ {0,1})
+  //   - persist failure can throw without losing other days' work
+  //     (there are no other days in this run)
+  //   - the structure walk's cost is amortized across the chain at
+  //     the queue level, not the engine level
+  //   - re-scan overlap on continuation chunks becomes impossible by
+  //     construction
+
+  let scansDone = 0;
+  let filesProcessed = 0;
+  const initialCursor: string | null = ctx.driveBootstrapCursor;
+  let finalCursor: string | null = initialCursor;
+  let bootstrapCompleted: boolean;
+  const nextDay = plan.nextDay;
+  if (!nextDay) {
+    bootstrapCompleted = await commitCaughtUp(args, sc, plan);
+  } else {
+    log(
+      rule(
+        `Scan: ${nextDay.date}  (${nextDay.files.length} file${nextDay.files.length === 1 ? '' : 's'})`,
+      ),
+    );
+    filesProcessed = nextDay.files.length;
+    log('');
+
+    const scanStart = Date.now();
+    const outcome = await processBatch(nextDay.files, {
+      ...batchOptions(args, sc, nextDay.date, args.driveSyncRunId ?? null),
+      concurrency: args.concurrency ?? DEFAULT_CONCURRENCY,
+    });
+    await printScanOutcome(outcome, nextDay.date, Date.now() - scanStart);
+
+    ({ bootstrapCompleted } = await commitDay(args, sc, plan, outcome));
+    scansDone = 1;
+    finalCursor = nextDay.date;
+  }
+
+  const overallMs = Date.now() - overallStart;
+  log(
+    rule(
+      `Backfill done — ${scansDone} scan / ${filesProcessed} file${filesProcessed === 1 ? '' : 's'} processed in ${fmtMs(overallMs)}`,
+    ),
+  );
+
+  // Phase summary goes LAST so it survives the 40-line tailLogSummary
+  // and appears in the gub-admin Recent backfill requests row.
+  printPhaseSummary(overallMs);
+  log('');
+
+  return {
+    scansProcessed: scansDone,
+    filesProcessed,
+    durationMs: overallMs,
+    finalCursorYmd: finalCursor !== initialCursor ? finalCursor : null,
+    day: scansDone > 0 ? (nextDay?.date ?? null) : null,
+    activeDaysFirst: plan.span.first,
+    activeDaysLast: plan.span.last,
+    activeDaysCount: plan.span.days,
+    structureOnlyMode: false,
+    bootstrapCompleted,
+  };
+}
+
+// ── The steps of one day (D54) ───────────────────────────────────────────────
+//
+// runBackfill runs them once per invocation (the CLI and backfill-pending).
+// The scheduler (scope-source.ts) runs them day after day in one process:
+// openQueuedDay, then the day's reads and its merge as separate tasks, then
+// commitDay. The entity and the structure are loaded FRESH for every day:
+// they are the previous day's merge's output, so they are never cached per
+// scope.
+
+/** The entity a day scans, its pieces and its structure: loaded fresh per day. */
+export interface ScopeContext {
+  ctx: EntityCtx;
+  piecesById: Map<string, { name: string; driveFolderId: string }>;
+  attributor: Attributor | null;
+  nameDirectory: CampaignNameDirectory | null;
+  familyByCampaignId: Map<string, string[]> | null;
+  /** FolderNode.path by folder id — the deterministic breadcrumb (NOT the
+   *  LLM-echoed folder_path). Used to persist campaign.driveFolderPath at
+   *  creation so the merge's year gate has a structural year to read. */
+  folderPathById: Map<string, string> | null;
+}
+
+/** The scope's drives, its queue, and the day to scan next. */
+export interface ScopePlan {
+  sources: Array<{ drive: ScopeDrive; folderId: string; label: string }>;
+  /** The scope's days are kept in the backfill queue (D53). */
+  queueMode: boolean;
+  /** The start of the listing's day: the backfill covers the days before it. */
+  lineYmd: string;
+  /** The day to scan; undefined when the scope is caught up. */
+  nextDay: DayBucket | undefined;
+  /** Queue mode: the day's rows, drained once it commits. */
+  queuedRowIds: string[];
+  span: { days: number; first: string | null; last: string | null };
+  driveOfFile: Map<string, ScopeDrive>;
+  /** In-memory walk only: every active day, for the completion check. */
+  activeDates: DayBucket[];
+}
+
+type ScopeEntity = Pick<ScopeContext, 'ctx' | 'piecesById'>;
+
+async function loadScopeEntity(args: Args): Promise<ScopeEntity> {
   const ctx = await timed('setup', () => loadEntity(args));
   log(`  Entity: ${ctx.type}: ${ctx.name}  (${ctx.id})`);
   log(`  Folder: ${ctx.folderId}`);
@@ -120,53 +265,49 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
   if (piecesById.size > 0) {
     log(`  Pieces: ${piecesById.size} (folders gathered with the campaign)`);
   }
+  return { ctx, piecesById };
+}
 
-  // ── Stage 1: structure-only mode ──────────────────────────────────────────
-  // Resolve + print the entity map, then exit. No file extraction. This is
-  // the isolated validation surface for the structure read — eyeball the
-  // map against the real tree before any of it drives attribution.
-  if (args.structureOnly) {
-    log('');
-    log(rule('Structure resolution (Stage 1 — map only, no extraction)'));
-    await runStructureOnly(ctx);
-    return { ...emptyResult(), structureOnlyMode: true };
-  }
-
-  log(`  Sort: createdTime ${args.newestFirst ? 'DESC (newest first)' : 'ASC (oldest first)'}`);
-  log('');
-
+async function loadScopeStructure(args: Args, entity: ScopeEntity): Promise<ScopeContext> {
   // ── Stage 2: structure-aware attribution for account scans ───────────────
   // For account scans, resolve the folder topology FIRST, build the
   // file→entity attributor from it, and pass it into batch processing so
   // every campaign observation routes to its correct campaign bucket.
   // Campaign scans skip this — they scan within a single known campaign
   // and don't need cross-campaign attribution.
-  let attributor: Attributor | null = null;
-  let nameDirectory: CampaignNameDirectory | null = null;
-  let familyByCampaignId: Map<string, string[]> | null = null;
-  /** FolderNode.path by folder id — the deterministic breadcrumb (NOT the
-   *  LLM-echoed folder_path). Used to persist campaign.driveFolderPath at
-   *  creation so the merge's year gate has a structural year to read. */
-  let folderPathById: Map<string, string> | null = null;
-  if (ctx.type === 'account') {
-    const st = await resolveAccountStructure(ctx, {
+  const sc: ScopeContext = {
+    ...entity,
+    attributor: null,
+    nameDirectory: null,
+    familyByCampaignId: null,
+    folderPathById: null,
+  };
+  if (entity.ctx.type === 'account') {
+    const st = await resolveAccountStructure(entity.ctx, {
       trustCache: true, // bootstrap chain: hours-scale, structure barely drifts
       persistCache: !args.dryrun,
     });
-    attributor = st.attributor;
-    nameDirectory = st.nameDirectory;
-    familyByCampaignId = st.familyByCampaignId;
-    folderPathById = st.folderPathById;
+    sc.attributor = st.attributor;
+    sc.nameDirectory = st.nameDirectory;
+    sc.familyByCampaignId = st.familyByCampaignId;
+    sc.folderPathById = st.folderPathById;
   }
+  return sc;
+}
 
-  // ── The day to scan (D53) ───────────────────────────────────────────────
-  //
-  // One timeline over the scope's drives (D48). An account scan of drives in
-  // account_drives keeps its days in the backfill queue (queue.ts): the first
-  // run lists each drive once and writes the days before the line; every run
-  // takes the oldest queued day and drains it. Nothing else is persisted:
-  // a dryrun, --flat, a campaign scan and a legacy drive (no account_drives
-  // row) list their files on every run and walk them in memory, as before.
+/**
+ * The scope's queue listing, and the day to scan next.
+ *
+ * One timeline over the scope's drives (D48). An account scan of drives in
+ * account_drives keeps its days in the backfill queue (queue.ts): the first
+ * run lists each drive once, page by page, writing the days before the line
+ * as they arrive (queue-listing.ts); every run takes the oldest queued day
+ * and drains it. Nothing else is persisted: a dryrun, --flat, a campaign
+ * scan and a legacy drive (no account_drives row) list their files on every
+ * run and walk them in memory, as before.
+ */
+export async function prepareScope(args: Args, sc: ScopeContext): Promise<ScopePlan> {
+  const { ctx, piecesById } = sc;
   log(rule('Discover files'));
   const firstDrive = ctx.scope.drives[0];
   if (!firstDrive) throw new Error(`Account ${ctx.accountId} has no drive in this scope`);
@@ -209,23 +350,20 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
     const withRows = await timed('queue_load', () => drivesWithQueue(ids));
     for (const src of sources) {
       const drive = src.drive as ScopeDrive & { id: string };
-      // Rows left: carry on draining. No rows but a line: drained, completed
-      // below. Neither: list the drive and write its queue.
-      if (withRows.has(drive.id) || drive.backfillLine !== null) continue;
+      // A line: the drive was listed, carry on draining (no rows left: it is
+      // completed below). No line: list the drive and write its queue. Rows
+      // with no line are a partial queue, left by a run that died while
+      // listing: never drained, but discarded and listed again.
+      if (drive.backfillLine !== null) continue;
+      if (withRows.has(drive.id)) {
+        // The line may have been set since the scope was loaded.
+        if (!(await isPartialQueue(drive.id))) continue;
+        const discarded = await discardPartialQueue(drive.id);
+        log(`  Discarded a partial queue (${src.label}): ${discarded} row(s); listing again`);
+      }
       if (sources.length > 1) log(`  Drive: ${src.label}`);
-      const files = await timed('file_discovery', () =>
-        gatherFilesAuto(src.folderId, src.label, args.newestFirst),
-      );
-      log(`  Files in folder: ${files.length}`);
-      const driveStart = await timed('drive_start', () => driveStartTime(src.folderId));
-      // Days up to the cursor were read before (a drive part-way through on
-      // the old saved list); days from the line on are forward sync's.
-      const days = groupFilesByDate(files, { listedAt, driveStart }).filter(
-        (d) => d.date < lineYmd && (!drive.bootstrapCursor || d.date > drive.bootstrapCursor),
-      );
-      const { rows } = await timed('queue_write', () => writeQueue(drive, days, lineYmd));
-      log(
-        `  ✓ Queued ${days.length} day(s), ${rows} row(s), before ${lineYmd} (drive started ${driveStart ?? 'unknown'})`,
+      await timed('queue_write', () =>
+        listAndQueueDrive(drive, src.folderId, src.label, lineYmd, listedAt),
       );
     }
     const q = await timed('queue_next', () => nextQueuedDay(ids));
@@ -319,270 +457,324 @@ async function runBackfillInner(args: Args): Promise<BackfillRunResult> {
     }
   }
   log('');
+  return { sources, queueMode, lineYmd, nextDay, queuedRowIds, span, driveOfFile, activeDates };
+}
 
+function logPersistMode(args: Args): void {
   if (args.dryrun) {
     log('  --dryrun is set: nothing will be written to the DB.');
   } else {
     log('  ⚠ Persisting to DB (system-staff attribution). Use --dryrun to preview.');
   }
   log('');
+}
 
-  // ── One-day scan ─────────────────────────────────────────────────────────
-  //
-  // Locked invariant: **one scan = one active day of file CRUD**. Each
-  // invocation scans the oldest pending day, processes its files, records the
-  // day, and returns. Walking N days = N invocations — the queue chains
-  // continuations one row at a time via backfill-queue.ts; CLI users loop
-  // manually.
-  //
-  // Why one-day-per-scan:
-  //   - cursor advancement is unambiguous (scansProcessed ∈ {0,1})
-  //   - persist failure can throw without losing other days' work
-  //     (there are no other days in this run)
-  //   - the structure walk's cost is amortized across the chain at
-  //     the queue level, not the engine level
-  //   - re-scan overlap on continuation chunks becomes impossible by
-  //     construction
+/** openDayBatch's options (processBatch's but the concurrency) for the scope's day `date`. */
+function batchOptions(
+  args: Args,
+  sc: ScopeContext,
+  date: string,
+  driveSyncRunId: string | null,
+): Parameters<typeof openDayBatch>[1] {
+  return {
+    ctx: sc.ctx,
+    attributor: sc.attributor,
+    nameDirectory: sc.nameDirectory,
+    folderPathById: sc.folderPathById,
+    piecesById: sc.piecesById.size > 0 ? sc.piecesById : null,
+    familyByCampaignId: sc.familyByCampaignId,
+    application: args.dryrun ? 'dryrun' : 'apply',
+    editedAt: date,
+    driveSyncRunId,
+  };
+}
 
-  let scansDone = 0;
-  let filesProcessed = 0;
-  const initialCursor: string | null = ctx.driveBootstrapCursor;
-  let finalCursor: string | null = initialCursor;
-  let bootstrapCompleted: boolean;
-  if (!nextDay) {
-    log(rule(`No active days past ${initialCursor ?? '(start)'} — bootstrap caught up`));
-    bootstrapCompleted = true;
-    // Persist the completion flag even when no day was processed —
-    // signals to the queue and UI that bootstrap is done. Cursor stays
-    // at the last processed day (or null if the drive was empty).
-    if (!args.dryrun) {
-      for (const src of sources) {
-        if (src.drive.bootstrapCompletedAt) continue;
-        await timed('persist_cursor', () =>
-          persistDriveCursor(ctx.accountId, src.drive, src.drive.bootstrapCursor ?? lineYmd, true),
-        );
-      }
-    }
-  } else {
-    log(
-      rule(
-        `Scan: ${nextDay.date}  (${nextDay.files.length} file${nextDay.files.length === 1 ? '' : 's'})`,
-      ),
-    );
-    filesProcessed = nextDay.files.length;
-    log('');
+/** A scope the scheduler can't run: not on the backfill queue (a legacy drive, a campaign). */
+export class NotOnQueueError extends Error {
+  constructor(what: string) {
+    super(`${what} is not on the backfill queue (D53): only backfill-pending runs it`);
+    this.name = 'NotOnQueueError';
+  }
+}
 
-    const scanStart = Date.now();
-    const outcome = await processBatch(nextDay.files, {
-      ctx,
-      attributor,
-      nameDirectory,
-      folderPathById,
-      piecesById: piecesById.size > 0 ? piecesById : null,
-      familyByCampaignId,
-      application: args.dryrun ? 'dryrun' : 'apply',
-      editedAt: nextDay.date,
-      concurrency: args.concurrency ?? DEFAULT_CONCURRENCY,
-      driveSyncRunId: args.driveSyncRunId ?? null,
-    });
-    const scanMs = Date.now() - scanStart;
+/** A queued day, opened: its reads and its merge are the scheduler's to run. */
+export interface OpenedDay {
+  sc: ScopeContext;
+  plan: ScopePlan;
+  date: string;
+  files: TraversedFile[];
+  batch: DayBatch;
+}
 
-    // ── Print synthesized status_markdowns for this scan ──────────────
-    log('');
-    log(
-      `  ── Synthesized (${outcome.synthesized.length} entit${outcome.synthesized.length === 1 ? 'y' : 'ies'}) ──`,
-    );
-    if (outcome.synthesized.length === 0) {
-      log('     (no entities synthesized this scan)');
-    }
-    for (const result of outcome.synthesized) {
-      log('');
-      const header =
-        result.entityStatus === 'account'
-          ? `Account: "${result.entityName}"`
-          : result.entityStatus === 'piece'
-            ? `Piece: "${result.entityName}"`
-            : result.entityStatus === 'existing'
-              ? `Campaign (existing): "${result.entityName}"`
-              : `Campaign (NEW candidate): "${result.entityName}"`;
-      log(`  ▸ ${header}`);
-      log(
-        `     ${result.observationsCount} obs / ${result.filesCount} file(s)  ·  synthesis ${fmtMs(result.synthesisMs)}`,
-      );
-      if (result.distillResult) {
-        log(
-          `     distill: ${result.distillResult.proposalsCreated} field changes / ${result.distillResult.notesWritten} notes`,
-        );
-      }
-      // D2 (#38): candidate insights assembled from the distilled output.
-      // In-memory only — the acceptance surface until D4 persists them.
-      if (result.candidates.length > 0) {
-        log(
-          `     candidates: ${result.candidates.length} insight candidate(s) (not persisted — D2)`,
-        );
-        for (const c of result.candidates) {
-          const scope =
-            c.entityType === 'account'
-              ? `account ${c.entityId}`
-              : `campaign(${c.entityStatus}) ${c.entityId}`;
-          const text = c.text.length > 100 ? `${c.text.slice(0, 100)}…` : c.text;
-          log(`       · [${c.origin}] "${text}"`);
-          log(
-            `         ${scope}  ·  account ${c.accountId}  ·  ${c.sourceFileIds.length} source file(s)  ·  confidence ${c.confidence.toFixed(2)}`,
-          );
-        }
-      }
-      log('     ┌── status_markdown ──────────────────');
-      for (const line of result.synthesizedMarkdown.split('\n')) {
-        log(`     │ ${line}`);
-      }
-      log('     └─────────────────────────────────────');
-      if (result.synthesizedSensitiveMarkdown) {
-        log('     ┌── status_sensitive_markdown ────── ⚠ restricted');
-        for (const line of result.synthesizedSensitiveMarkdown.split('\n')) {
-          log(`     │ ${line}`);
-        }
-        log('     └─────────────────────────────────────');
-      }
-    }
+/**
+ * Open a scope's next queued day for the scheduler (D54): the entity and the
+ * structure loaded fresh, the queue listed for a drive that has none yet
+ * (prepareScope), then the oldest queued day and its batch. `runIdFor` names
+ * the `drive_sync_runs` row the day is recorded under; it is asked only once
+ * a day is found. Null when the scope is caught up: its drives are then
+ * marked complete (commitCaughtUp). A day that failed is opened again as the
+ * same day: it was never drained.
+ */
+export async function openQueuedDay(
+  args: Args,
+  runIdFor: (date: string) => Promise<string>,
+): Promise<OpenedDay | null> {
+  log('');
+  log(rule('Backfill (scheduler)'));
+  const entity = await loadScopeEntity(args);
+  if (entity.ctx.type !== 'account') throw new NotOnQueueError(`A ${entity.ctx.type} scan`);
+  const sc = await loadScopeStructure(args, entity);
+  const plan = await prepareScope(args, sc);
+  // A scope whose every drive is complete has no source and no queue: caught up.
+  if (!plan.queueMode && plan.sources.length > 0) {
+    throw new NotOnQueueError(`Scope ${entity.ctx.name}`);
+  }
+  logPersistMode(args);
+  if (!plan.nextDay) {
+    await commitCaughtUp(args, sc, plan);
+    return null;
+  }
+  const { date, files } = plan.nextDay;
+  const runId = await runIdFor(date);
+  log(rule(`Scan: ${date}  (${files.length} file${files.length === 1 ? '' : 's'})`));
+  log('');
+  const batch = await openDayBatch(files, batchOptions(args, sc, date, runId));
+  return { sc, plan, date, files, batch };
+}
 
-    // D3 (#39): flag-gated reconciliation over the scan's aggregated
-    // candidates. Op producer only — zero DB writes in any mode. Fails
-    // soft (a missing preset on an unseeded dev DB must not kill the
-    // scan print).
-    if (config.INSIGHT_RECONCILE === 'dryrun' && outcome.candidates.length > 0) {
-      log('');
-      log(
-        `  ── Reconciliation ops (${outcome.candidates.length} candidate(s) — D3 dryrun, not persisted) ──`,
-      );
-      try {
-        const reconcileStart = Date.now();
-        const ops = await reconcileCandidates(outcome.candidates, {
-          warn: (m) => log(`     ⚠ ${m}`),
-        });
-        for (const op of ops) {
-          const c = op.candidate;
-          const text = c.text.length > 100 ? `${c.text.slice(0, 100)}…` : c.text;
-          const scope =
-            c.entityType === 'account'
-              ? `account ${c.entityId}`
-              : `campaign(${c.entityStatus ?? 'existing'}) ${c.entityId}`;
-          const targetIdx = op.targetInsightId
-            ? op.retrieval.neighborIds.indexOf(op.targetInsightId)
-            : -1;
-          const distance = targetIdx >= 0 ? op.retrieval.distances[targetIdx] : undefined;
-          const parts = [
-            `confidence ${op.confidence.toFixed(2)}`,
-            `retrieved ${op.retrieval.neighborIds.length}/${op.retrieval.k}`,
-          ];
-          if (op.targetInsightId) {
-            parts.unshift(
-              `target ${op.targetInsightId}${distance !== undefined ? ` (d=${distance.toFixed(3)})` : ''}`,
-            );
-          }
-          if (op.demotedFrom) parts.push(`demoted from ${op.demotedFrom}`);
-          if (op.unresolvedEntity) parts.push('unresolved entity');
-          log(`     · ${op.op}  "${text}"`);
-          log(`         ${scope}  ·  ${parts.join('  ·  ')}`);
-        }
-        log(`     ✓ ${ops.length} op(s) in ${fmtMs(Date.now() - reconcileStart)}`);
-      } catch (err) {
-        log(`     ⚠ reconcile skipped: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    log('');
-    log(`  ✓ Scan done in ${fmtMs(scanMs)}  (${nextDay.date})`);
-    log('');
-
-    // Day-commit gate: a synthesis/apply/propose failure means at least
-    // one entity's day is NOT recorded. Throw BEFORE the cursor persists
-    // so the queue retry re-runs this day — the alternative is silent
-    // permanent loss (the day-walk never revisits a committed day).
-    // Dryrun previews report the count but complete normally.
-    if (!args.dryrun && outcome.stage3Failures > 0) {
-      throw new Error(
-        `${outcome.stage3Failures} entity stage-3 failure(s) on ${nextDay.date} — day NOT committed; the queue retry re-runs it`,
-      );
-    }
-    // Same for the Drive name index: a snapshot row that failed to write
-    // leaves its file stale there, and a committed day is never revisited.
-    // The retry writes the day's rows again (append-only: one more row per
-    // file for every failed attempt).
-    if (!args.dryrun && outcome.snapshotWriteFailures > config.SNAPSHOT_WRITE_FAILURE_LIMIT) {
-      throw new Error(
-        `${outcome.snapshotWriteFailures} snapshot write failure(s) on ${nextDay.date} (SNAPSHOT_WRITE_FAILURE_LIMIT=${config.SNAPSHOT_WRITE_FAILURE_LIMIT}) — day NOT committed; the queue retry re-runs it`,
-      );
-    }
-
-    scansDone = 1;
-    finalCursor = nextDay.date;
-
-    // Record the day. NO try/catch — failure must propagate. With only one
-    // day per chunk, swallowing here would leave the row reporting
-    // `completed` while the day stays pending. Synthesis writes are already
-    // committed above (processBatch with persist=true), so letting this
-    // throw doesn't lose observation data — only the day's record, which the
-    // next chunk redoes from the same starting point.
-    if (queueMode) {
-      const done = await timed('queue_drain', () =>
-        drainDay(
-          sources.map((src) => src.drive as ScopeDrive & { id: string }),
-          nextDay.date,
-          queuedRowIds,
+/**
+ * Nothing left to scan: mark the scope's drives complete. Persisted even
+ * when no day was processed — it tells the queue and the UI the bootstrap is
+ * done; each cursor stays at its last processed day (or the line for an
+ * empty drive). Returns true (caught up).
+ */
+export async function commitCaughtUp(
+  args: Args,
+  sc: ScopeContext,
+  plan: ScopePlan,
+): Promise<boolean> {
+  log(
+    rule(`No active days past ${sc.ctx.driveBootstrapCursor ?? '(start)'} — bootstrap caught up`),
+  );
+  if (!args.dryrun) {
+    for (const src of plan.sources) {
+      if (src.drive.bootstrapCompletedAt) continue;
+      await timed('persist_cursor', () =>
+        persistDriveCursor(
+          sc.ctx.accountId,
+          src.drive,
+          src.drive.bootstrapCursor ?? plan.lineYmd,
+          true,
         ),
       );
-      bootstrapCompleted = [...done.values()].every(Boolean);
-    } else {
-      // Every drive has now passed this day. One is done when none of its
-      // files is on a later day; the scope is done when every drive is.
-      // Only a file still pending (past its drive's cursor) counts; decided
-      // before any cursor moves.
-      const day = nextDay.date;
-      const laterFor = (drive: ScopeDrive): boolean =>
-        !args.flat &&
-        activeDates.some(
-          (d) =>
-            d.date > day &&
-            (!drive.bootstrapCursor || d.date > drive.bootstrapCursor) &&
-            d.files.some((f) => driveOfFile.get(f.id) === drive),
+    }
+  }
+  return true;
+}
+
+/** Completes a committed day's run row (the scheduler's; backfill-pending completes its own). */
+export type CompleteRun = (r: {
+  day: string;
+  filesProcessed: number;
+  bootstrapCompleted: boolean;
+}) => Promise<void>;
+
+/**
+ * Commit a scanned day: the gates, then the drain (queue mode) or the
+ * cursors (in-memory walk), then `completeRun` (the scheduler's run row).
+ * Throws when a gate holds the day back: it is then never drained, so the
+ * retry scans the same day again.
+ */
+export async function commitDay(
+  args: Args,
+  sc: ScopeContext,
+  plan: ScopePlan,
+  outcome: BatchOutcome,
+  completeRun?: CompleteRun,
+): Promise<{ bootstrapCompleted: boolean }> {
+  const nextDay = plan.nextDay;
+  if (!nextDay) throw new Error('commitDay: the plan has no day to commit');
+  // Day-commit gate: a synthesis/apply/propose failure means at least
+  // one entity's day is NOT recorded. Throw BEFORE the cursor persists
+  // so the queue retry re-runs this day — the alternative is silent
+  // permanent loss (the day-walk never revisits a committed day).
+  // Dryrun previews report the count but complete normally.
+  if (!args.dryrun && outcome.stage3Failures > 0) {
+    throw new Error(
+      `${outcome.stage3Failures} entity stage-3 failure(s) on ${nextDay.date} — day NOT committed; the queue retry re-runs it`,
+    );
+  }
+  // Same for the Drive name index: a snapshot row that failed to write
+  // leaves its file stale there, and a committed day is never revisited.
+  // The retry writes the day's rows again (append-only: one more row per
+  // file for every failed attempt).
+  if (!args.dryrun && outcome.snapshotWriteFailures > config.SNAPSHOT_WRITE_FAILURE_LIMIT) {
+    throw new Error(
+      `${outcome.snapshotWriteFailures} snapshot write failure(s) on ${nextDay.date} (SNAPSHOT_WRITE_FAILURE_LIMIT=${config.SNAPSHOT_WRITE_FAILURE_LIMIT}) — day NOT committed; the queue retry re-runs it`,
+    );
+  }
+
+  // Record the day. NO try/catch — failure must propagate. With only one
+  // day per chunk, swallowing here would leave the row reporting
+  // `completed` while the day stays pending. Synthesis writes are already
+  // committed above (processBatch with persist=true), so letting this
+  // throw doesn't lose observation data — only the day's record, which the
+  // next chunk redoes from the same starting point.
+  let bootstrapCompleted: boolean;
+  if (plan.queueMode) {
+    const done = await timed('queue_drain', () =>
+      drainDay(
+        plan.sources.map((src) => src.drive as ScopeDrive & { id: string }),
+        nextDay.date,
+        plan.queuedRowIds,
+      ),
+    );
+    bootstrapCompleted = [...done.values()].every(Boolean);
+  } else {
+    // Every drive has now passed this day. One is done when none of its
+    // files is on a later day; the scope is done when every drive is.
+    // Only a file still pending (past its drive's cursor) counts; decided
+    // before any cursor moves.
+    const day = nextDay.date;
+    const laterFor = (drive: ScopeDrive): boolean =>
+      !args.flat &&
+      plan.activeDates.some(
+        (d) =>
+          d.date > day &&
+          (!drive.bootstrapCursor || d.date > drive.bootstrapCursor) &&
+          d.files.some((f) => plan.driveOfFile.get(f.id) === drive),
+      );
+    const doneByDrive = new Map(plan.sources.map((src) => [src.drive, !laterFor(src.drive)]));
+    bootstrapCompleted = [...doneByDrive.values()].every(Boolean);
+    if (!args.dryrun) {
+      for (const src of plan.sources) {
+        const cursor = src.drive.bootstrapCursor;
+        const ymd = cursor && cursor > day ? cursor : day;
+        await timed('persist_cursor', () =>
+          persistDriveCursor(sc.ctx.accountId, src.drive, ymd, doneByDrive.get(src.drive)!),
         );
-      const doneByDrive = new Map(sources.map((src) => [src.drive, !laterFor(src.drive)]));
-      bootstrapCompleted = [...doneByDrive.values()].every(Boolean);
-      if (!args.dryrun) {
-        for (const src of sources) {
-          const cursor = src.drive.bootstrapCursor;
-          const ymd = cursor && cursor > day ? cursor : day;
-          await timed('persist_cursor', () =>
-            persistDriveCursor(ctx.accountId, src.drive, ymd, doneByDrive.get(src.drive)!),
-          );
-        }
       }
     }
   }
+  if (completeRun) {
+    await completeRun({
+      day: nextDay.date,
+      filesProcessed: nextDay.files.length,
+      bootstrapCompleted,
+    });
+  }
+  return { bootstrapCompleted };
+}
 
-  const overallMs = Date.now() - overallStart;
-  log(
-    rule(
-      `Backfill done — ${scansDone} scan / ${filesProcessed} file${filesProcessed === 1 ? '' : 's'} processed in ${fmtMs(overallMs)}`,
-    ),
-  );
-
-  // Phase summary goes LAST so it survives the 40-line tailLogSummary
-  // and appears in the gub-admin Recent backfill requests row.
-  printPhaseSummary(overallMs);
+/** The scan's synthesized status_markdowns, the D3 reconcile dryrun, and its time. */
+export async function printScanOutcome(
+  outcome: BatchOutcome,
+  day: string,
+  scanMs: number,
+): Promise<void> {
+  // ── Print synthesized status_markdowns for this scan ──────────────
   log('');
+  log(
+    `  ── Synthesized (${outcome.synthesized.length} entit${outcome.synthesized.length === 1 ? 'y' : 'ies'}) ──`,
+  );
+  if (outcome.synthesized.length === 0) {
+    log('     (no entities synthesized this scan)');
+  }
+  for (const result of outcome.synthesized) {
+    log('');
+    const header =
+      result.entityStatus === 'account'
+        ? `Account: "${result.entityName}"`
+        : result.entityStatus === 'piece'
+          ? `Piece: "${result.entityName}"`
+          : result.entityStatus === 'existing'
+            ? `Campaign (existing): "${result.entityName}"`
+            : `Campaign (NEW candidate): "${result.entityName}"`;
+    log(`  ▸ ${header}`);
+    log(
+      `     ${result.observationsCount} obs / ${result.filesCount} file(s)  ·  synthesis ${fmtMs(result.synthesisMs)}`,
+    );
+    if (result.distillResult) {
+      log(
+        `     distill: ${result.distillResult.proposalsCreated} field changes / ${result.distillResult.notesWritten} notes`,
+      );
+    }
+    // D2 (#38): candidate insights assembled from the distilled output.
+    // In-memory only — the acceptance surface until D4 persists them.
+    if (result.candidates.length > 0) {
+      log(`     candidates: ${result.candidates.length} insight candidate(s) (not persisted — D2)`);
+      for (const c of result.candidates) {
+        const scope =
+          c.entityType === 'account'
+            ? `account ${c.entityId}`
+            : `campaign(${c.entityStatus}) ${c.entityId}`;
+        const text = c.text.length > 100 ? `${c.text.slice(0, 100)}…` : c.text;
+        log(`       · [${c.origin}] "${text}"`);
+        log(
+          `         ${scope}  ·  account ${c.accountId}  ·  ${c.sourceFileIds.length} source file(s)  ·  confidence ${c.confidence.toFixed(2)}`,
+        );
+      }
+    }
+    log('     ┌── status_markdown ──────────────────');
+    for (const line of result.synthesizedMarkdown.split('\n')) {
+      log(`     │ ${line}`);
+    }
+    log('     └─────────────────────────────────────');
+    if (result.synthesizedSensitiveMarkdown) {
+      log('     ┌── status_sensitive_markdown ────── ⚠ restricted');
+      for (const line of result.synthesizedSensitiveMarkdown.split('\n')) {
+        log(`     │ ${line}`);
+      }
+      log('     └─────────────────────────────────────');
+    }
+  }
 
-  return {
-    scansProcessed: scansDone,
-    filesProcessed,
-    durationMs: overallMs,
-    finalCursorYmd: finalCursor !== initialCursor ? finalCursor : null,
-    day: scansDone > 0 ? (nextDay?.date ?? null) : null,
-    activeDaysFirst: span.first,
-    activeDaysLast: span.last,
-    activeDaysCount: span.days,
-    structureOnlyMode: false,
-    bootstrapCompleted,
-  };
+  // D3 (#39): flag-gated reconciliation over the scan's aggregated
+  // candidates. Op producer only — zero DB writes in any mode. Fails
+  // soft (a missing preset on an unseeded dev DB must not kill the
+  // scan print).
+  if (config.INSIGHT_RECONCILE === 'dryrun' && outcome.candidates.length > 0) {
+    log('');
+    log(
+      `  ── Reconciliation ops (${outcome.candidates.length} candidate(s) — D3 dryrun, not persisted) ──`,
+    );
+    try {
+      const reconcileStart = Date.now();
+      const ops = await reconcileCandidates(outcome.candidates, {
+        warn: (m) => log(`     ⚠ ${m}`),
+      });
+      for (const op of ops) {
+        const c = op.candidate;
+        const text = c.text.length > 100 ? `${c.text.slice(0, 100)}…` : c.text;
+        const scope =
+          c.entityType === 'account'
+            ? `account ${c.entityId}`
+            : `campaign(${c.entityStatus ?? 'existing'}) ${c.entityId}`;
+        const targetIdx = op.targetInsightId
+          ? op.retrieval.neighborIds.indexOf(op.targetInsightId)
+          : -1;
+        const distance = targetIdx >= 0 ? op.retrieval.distances[targetIdx] : undefined;
+        const parts = [
+          `confidence ${op.confidence.toFixed(2)}`,
+          `retrieved ${op.retrieval.neighborIds.length}/${op.retrieval.k}`,
+        ];
+        if (op.targetInsightId) {
+          parts.unshift(
+            `target ${op.targetInsightId}${distance !== undefined ? ` (d=${distance.toFixed(3)})` : ''}`,
+          );
+        }
+        if (op.demotedFrom) parts.push(`demoted from ${op.demotedFrom}`);
+        if (op.unresolvedEntity) parts.push('unresolved entity');
+        log(`     · ${op.op}  "${text}"`);
+        log(`         ${scope}  ·  ${parts.join('  ·  ')}`);
+      }
+      log(`     ✓ ${ops.length} op(s) in ${fmtMs(Date.now() - reconcileStart)}`);
+    } catch (err) {
+      log(`     ⚠ reconcile skipped: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  log('');
+  log(`  ✓ Scan done in ${fmtMs(scanMs)}  (${day})`);
+  log('');
 }

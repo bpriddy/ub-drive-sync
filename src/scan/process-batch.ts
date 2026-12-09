@@ -56,6 +56,7 @@ import { config } from '../config';
 import { binaryContentHash, contentHashFor, contentZone } from './content-gate';
 import { log, fmtBytes, fmtMs } from './output';
 import { timed } from './timing';
+import { withDbConnection } from '../limits';
 import { runWithConcurrency } from './util';
 import { isTransientFailure } from './failure-class';
 import {
@@ -702,18 +703,31 @@ export async function openDayBatch(
             });
           } else {
             firstSighting = true;
-            await prisma.driveRestrictedFile.create({
-              data: {
-                accountId: ctx.accountId,
-                campaignId:
-                  attribution.matchedCampaignId ?? (ctx.type === 'campaign' ? ctx.id : null),
-                fileId: file.id,
-                name: file.name,
-                path: file.path,
-                mimeType: file.mimeType,
-                parentFolderId: file.parents?.[0] ?? null,
-              },
-            });
+            try {
+              await prisma.driveRestrictedFile.create({
+                data: {
+                  accountId: ctx.accountId,
+                  campaignId:
+                    attribution.matchedCampaignId ?? (ctx.type === 'campaign' ? ctx.id : null),
+                  fileId: file.id,
+                  name: file.name,
+                  path: file.path,
+                  mimeType: file.mimeType,
+                  parentFolderId: file.parents?.[0] ?? null,
+                },
+              });
+            } catch (err) {
+              // Another scope of the account (an office running at the same
+              // time, D54) saw the file between the lookup and the create.
+              if (!isUniqueViolation(err)) throw err;
+              firstSighting = false;
+              await prisma.driveRestrictedFile.updateMany({
+                where: { accountId: ctx.accountId, fileId: file.id },
+                data: { lastProbedAt: new Date() },
+              });
+            }
+          }
+          if (firstSighting) {
             // First sighting: the dossier should KNOW the file exists — a
             // hole you can see beats one you can't (restriction correlates
             // with value: briefs, budgets, recaps).
@@ -987,7 +1001,7 @@ export async function openDayBatch(
       campaignId: o.attribution.matchedCampaignId ?? (ctx.type === 'campaign' ? ctx.id : null),
     };
     try {
-      await writeSnapshot(snapshotForScanOutcome(o, scope, driveSyncRunId));
+      await withDbConnection(() => writeSnapshot(snapshotForScanOutcome(o, scope, driveSyncRunId)));
     } catch (err) {
       snapshotWriteFailures++;
       // The code only: summarizeError can embed query arguments (names, paths).
@@ -1980,4 +1994,9 @@ export async function openDayBatch(
   }
 
   return { size: batch.length, profile, readFile, merge };
+}
+
+/** A Prisma unique-constraint violation (P2002). */
+function isUniqueViolation(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === 'P2002';
 }

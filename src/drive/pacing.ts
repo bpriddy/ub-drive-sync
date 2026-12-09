@@ -19,6 +19,7 @@ import { isRateLimitError } from './retry';
 export class StartRatePacer {
   readonly minIntervalMs: number;
   private nextStartAt = 0;
+  private readonly startListeners = new Set<() => void>();
 
   constructor(callsPerSec: number) {
     this.minIntervalMs = Math.ceil(1000 / callsPerSec);
@@ -30,6 +31,19 @@ export class StartRatePacer {
     const startAt = Math.max(now, this.nextStartAt);
     this.nextStartAt = startAt + this.minIntervalMs;
     if (startAt > now) await new Promise((resolve) => setTimeout(resolve, startAt - now));
+    // In the caller's async context, so a listener can tell whose call started.
+    for (const fn of this.startListeners) fn();
+  }
+
+  /**
+   * Call `fn` each time a caller's start slot comes up (the scheduler's probe
+   * counts a file's first call through a gate). Returns the unsubscribe.
+   */
+  onStart(fn: () => void): () => void {
+    this.startListeners.add(fn);
+    return () => {
+      this.startListeners.delete(fn);
+    };
   }
 
   /** How long a caller acquiring now would wait, 0 if it could start at once. Reserves nothing. */

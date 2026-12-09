@@ -1,0 +1,284 @@
+/**
+ * runScheduler end to end (D54): two claimed scopes run through the real
+ * Scheduler, SchedMetrics, reserving probe, limits, Drive limiter and
+ * BackfillScopeSource. The DB-facing steps (claims, the queue, the run rows)
+ * and the day's work are fakes: a file read is a Drive call through the
+ * limiter, a merge is a short "LLM" wait.
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.hoisted(() => {
+  process.env.DATABASE_URL ??= 'postgres://test/test';
+});
+
+vi.mock('../../config', () => ({
+  config: {
+    DOWNLOAD_INFLIGHT_BYTES: 1_000,
+    DOWNLOAD_HEAVY_BYTES: 500,
+    NATIVE_READS_MAX: 4,
+    MAX_OPEN_SCOPES: 4,
+  },
+}));
+vi.mock('../../logger', () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock('../../prisma', () => ({ prisma: {} }));
+vi.mock('../../drive/backfill-queue', () => ({
+  ClaimHeartbeat: vi.fn(),
+  claimPendingRequests: vi.fn(),
+  reclaimStaleClaims: vi.fn(),
+  releaseClaim: vi.fn(),
+  requeueScope: vi.fn(),
+  resolveScopeFilter: vi.fn(),
+  createDayRun: vi.fn(),
+  completeDayRun: vi.fn(),
+  noteDayRetry: vi.fn(),
+  failDayRun: vi.fn(),
+}));
+vi.mock('../../backfill/run', () => ({
+  openQueuedDay: vi.fn(),
+  commitDay: vi.fn(),
+  printScanOutcome: vi.fn(),
+  NotOnQueueError: class extends Error {},
+}));
+vi.mock('../../scan/output', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../scan/output')>()),
+  log: vi.fn(),
+}));
+vi.mock('../../scan/timing', () => ({
+  resetPhaseTimer: vi.fn(),
+  printPhaseSummary: vi.fn(),
+  timed: <T>(_p: string, fn: () => Promise<T>) => fn(),
+}));
+
+import { runScheduler, type RunSchedulerDeps } from '../run-scheduler';
+import { BackfillScopeSource, type ScopeSourceDeps } from '../../backfill/scope-source';
+import { DriveRateLimiter } from '../../drive/client';
+import { StartRatePacer } from '../../drive/pacing';
+import { __resetLimitsForTests, limits } from '../../limits';
+import type { ClaimedRequest } from '../../drive/backfill-queue';
+import type { OpenedDay } from '../../backfill/run';
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+const req = (id: string, accountId: string, minutesAgo: number): ClaimedRequest => ({
+  id,
+  accountId,
+  officeId: null,
+  mode: 'bootstrap',
+  attempts: 1,
+  allRemaining: true,
+  errorMessage: null,
+  requestedAt: new Date(Date.now() - minutesAgo * 60_000),
+});
+
+interface World {
+  /** Queued days per scope (account id), oldest first, each a file count. */
+  queues: Map<string, Array<{ date: string; files: number }>>;
+  events: string[];
+  completed: Array<{ runId: string; day: string | null }>;
+  created: string[];
+  drive: DriveRateLimiter;
+  driveCalls: number;
+  mergeMs: number;
+}
+
+let w: World;
+
+/** The day steps over the fake queue: a read is a Drive call, a merge a short wait. */
+function sourceDeps(accountId: string): Partial<ScopeSourceDeps> {
+  return {
+    openQueuedDay: async (_args, runIdFor) => {
+      const day = w.queues.get(accountId)![0];
+      if (!day) return null;
+      const runId = await runIdFor(day.date);
+      const batch = {
+        size: day.files,
+        profile: () => ({ gates: ['drive' as const], bytes: 100, llm: true }),
+        readFile: async (i: number) => {
+          await w.drive.run(async () => {
+            w.driveCalls++;
+            await sleep(2);
+          });
+          w.events.push(`read ${accountId} ${day.date} #${i}`);
+        },
+        merge: async () => {
+          w.events.push(`merge-start ${accountId} ${day.date} @${runId}`);
+          await sleep(w.mergeMs);
+          return { synthesized: [], candidates: [], stage3Failures: 0, snapshotWriteFailures: 0 };
+        },
+      };
+      return { sc: {}, plan: {}, date: day.date, files: [], batch } as unknown as OpenedDay;
+    },
+    commitDay: async (_a, _sc, _plan, _outcome, completeRun) => {
+      const day = w.queues.get(accountId)!.shift()!; // drained
+      w.events.push(`merged ${accountId} ${day.date}`);
+      await completeRun?.({ day: day.date, filesProcessed: day.files, bootstrapCompleted: false });
+      return { bootstrapCompleted: false };
+    },
+    printScanOutcome: async () => undefined,
+    createDayRun: async (_r, day) => {
+      const id = `${accountId}-${day}`;
+      w.created.push(id);
+      return id;
+    },
+    completeDayRun: async (runId, r) => {
+      w.completed.push({ runId, day: r.day });
+    },
+    noteDayRetry: async () => undefined,
+    failDayRun: async () => undefined,
+  };
+}
+
+function deps(claims: ClaimedRequest[][], over: Partial<RunSchedulerDeps> = {}) {
+  const lines: string[] = [];
+  const released: string[] = [];
+  const requeued: string[] = [];
+  const d: Partial<RunSchedulerDeps> = {
+    claim: vi.fn(async () => claims.shift() ?? []),
+    resolveFilter: vi.fn(),
+    release: vi.fn(async (id: string) => {
+      released.push(id);
+      return true;
+    }),
+    requeue: vi.fn(async (r: ClaimedRequest) => {
+      requeued.push(r.id);
+      return `requeued-${r.id}`;
+    }),
+    reclaim: vi.fn(async () => 0),
+    heartbeat: () => ({ start: vi.fn(), stop: vi.fn() }),
+    makeSource: (r, o) =>
+      new BackfillScopeSource(r, { ...o, deps: sourceDeps(r.accountId), retryBaseMs: 5 }),
+    driveLimiter: () => w.drive,
+    pacers: {
+      docs: new StartRatePacer(1000),
+      slides: new StartRatePacer(1000),
+      sheets: new StartRatePacer(1000),
+    },
+    limits,
+    emit: (line) => lines.push(line),
+    ...over,
+  };
+  return { d, lines, released, requeued };
+}
+
+beforeEach(() => {
+  __resetLimitsForTests({ fileSlots: 3, driveInflightInitial: 2, driveInflightMax: 4 });
+  w = {
+    queues: new Map(),
+    events: [],
+    completed: [],
+    created: [],
+    drive: new DriveRateLimiter({ callsPerSec: 500, maxInFlight: 4 }),
+    driveCalls: 0,
+    mergeMs: 5,
+  };
+});
+
+describe('runScheduler', () => {
+  it('runs two scopes to the end of their queues, each merging its days in order', async () => {
+    w.queues.set('acc-a', [
+      { date: '2024-01-01', files: 3 },
+      { date: '2024-01-02', files: 2 },
+      { date: '2024-01-05', files: 4 },
+    ]);
+    w.queues.set('acc-b', [
+      { date: '2023-06-01', files: 5 },
+      { date: '2023-06-02', files: 1 },
+    ]);
+    const { d, lines } = deps([[req('req-a', 'acc-a', 20), req('req-b', 'acc-b', 10)]]);
+
+    const summary = await runScheduler({ idleExitMs: 30, claimEveryMs: 5, deps: d });
+
+    // Per scope: merged in date order, each merge after all of its day's reads.
+    for (const [acc, dates] of [
+      ['acc-a', ['2024-01-01', '2024-01-02', '2024-01-05']],
+      ['acc-b', ['2023-06-01', '2023-06-02']],
+    ] as const) {
+      const merged = w.events.filter((e) => e.startsWith(`merged ${acc}`)).map((e) => e.slice(-10));
+      expect(merged).toEqual(dates);
+      for (const date of dates) {
+        const lastRead = w.events.findLastIndex((e) => e.startsWith(`read ${acc} ${date}`));
+        const mergeStart = w.events.findIndex((e) => e.startsWith(`merge-start ${acc} ${date}`));
+        expect(mergeStart).toBeGreaterThan(lastRead);
+      }
+    }
+    // The scopes ran side by side: b's first day was read before a finished.
+    expect(w.events.findIndex((e) => e.startsWith('read acc-b'))).toBeLessThan(
+      w.events.findIndex((e) => e === 'merged acc-a 2024-01-05'),
+    );
+    // A run row per day: the request's for the first, a new one for each later day.
+    expect(w.completed).toEqual(
+      expect.arrayContaining([
+        { runId: 'req-a', day: '2024-01-01' },
+        { runId: 'acc-a-2024-01-02', day: '2024-01-02' },
+        { runId: 'acc-a-2024-01-05', day: '2024-01-05' },
+        { runId: 'req-b', day: '2023-06-01' },
+        { runId: 'acc-b-2023-06-02', day: '2023-06-02' },
+      ]),
+    );
+    expect(w.driveCalls).toBe(15);
+    expect(summary).toMatchObject({ daysMerged: 5, daysFailed: 0, failed: 0, requeuedAtExit: 0 });
+    expect(summary.scopes.map((s) => [s.scope, s.end, s.daysMerged])).toEqual([
+      ['acc-a:global', 'done', 3],
+      ['acc-b:global', 'done', 2],
+    ]);
+    // The measurement: one [sched.day] line per merged day, and the run summary.
+    const dayLines = lines.filter((l) => l.startsWith('[sched.day] '));
+    expect(dayLines).toHaveLength(5);
+    expect(JSON.parse(dayLines[0]!.slice('[sched.day] '.length))).toMatchObject({
+      ok: true,
+      files: expect.any(Number),
+    });
+    expect(lines.filter((l) => l.startsWith('[sched.gap] '))).toHaveLength(3);
+    const run = lines.find((l) => l.startsWith('[sched.run] '));
+    expect(JSON.parse(run!.slice('[sched.run] '.length))).toMatchObject({
+      daysMerged: 5,
+      peakRssMiB: expect.any(Number),
+    });
+    // The limits are detached again.
+    expect(limits().driveAimd.value).toBe(2);
+  });
+
+  it('claims a request that arrives while running, and exits only after idling', async () => {
+    w.queues.set('acc-a', [{ date: '2024-01-01', files: 1 }]);
+    w.queues.set('acc-b', [{ date: '2024-02-01', files: 1 }]);
+    const { d } = deps([[req('req-a', 'acc-a', 5)], [], [req('req-b', 'acc-b', 1)]]);
+    const summary = await runScheduler({ idleExitMs: 40, claimEveryMs: 2, deps: d });
+    expect(summary.scopes.map((s) => s.end)).toEqual(['done', 'done']);
+    expect(summary.daysMerged).toBe(2);
+  });
+
+  it('a trial limit stops a scope and hands its request back, queue intact', async () => {
+    w.queues.set('acc-a', [
+      { date: '2024-01-01', files: 1 },
+      { date: '2024-01-02', files: 1 },
+      { date: '2024-01-03', files: 1 },
+    ]);
+    const { d, requeued } = deps([[req('req-a', 'acc-a', 5)]]);
+    const summary = await runScheduler({ idleExitMs: 20, claimEveryMs: 2, maxDays: 2, deps: d });
+    expect(summary).toMatchObject({ daysMerged: 2, trialStopped: 1, failed: 0 });
+    expect(requeued).toEqual(['req-a']);
+    expect(w.queues.get('acc-a')!.map((q) => q.date)).toEqual(['2024-01-03']);
+  });
+
+  it('a stop hands every open scope back to pending', async () => {
+    w.queues.set('acc-a', [
+      { date: '2024-01-01', files: 2 },
+      { date: '2024-01-02', files: 2 },
+    ]);
+    w.mergeMs = 60;
+    const stop = new AbortController();
+    const { d, released, requeued } = deps([[req('req-a', 'acc-a', 5)]]);
+    const done = runScheduler({ idleExitMs: 1_000, claimEveryMs: 2, signal: stop.signal, deps: d });
+    await vi.waitFor(() => expect(w.events.some((e) => e.startsWith('merge-start'))).toBe(true));
+    stop.abort();
+    const summary = await done;
+    // Released while its first day merged; that merge then completed the row,
+    // so the scope gets a new pending request at its place in line.
+    expect(released).toEqual(['req-a']);
+    expect(requeued).toEqual(['req-a']);
+    expect(summary.scopes[0]!.end).toBe('running');
+    expect(w.queues.get('acc-a')!.map((q) => q.date)).toEqual(['2024-01-02']);
+  });
+});

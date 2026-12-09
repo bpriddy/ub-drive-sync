@@ -10,6 +10,10 @@
  * re-queued and then completed within the same execution is a recovery and
  * exits 0 — its retries stay visible as WARN lines and in `recovered`.
  *
+ * The scheduler mode (D54) reports the same counts: `failed` is the scopes
+ * whose day ran out of retries; a scope handed back to pending on a stop or
+ * a trial limit keeps its place and is not a failure (requeuedAtExit 0).
+ *
  * Config-free so the unit suite can import it (main.ts runs on import).
  */
 export interface DrainCounts {
@@ -19,7 +23,11 @@ export interface DrainCounts {
 
 function drainOf(mode: string, outcome: Record<string, unknown>): Partial<DrainCounts> | null {
   const drain =
-    mode === 'backfill-pending' ? outcome : mode === 'forward-all' ? outcome['drain'] : null;
+    mode === 'backfill-pending' || mode === 'scheduler'
+      ? outcome
+      : mode === 'forward-all'
+        ? outcome['drain']
+        : null;
   return drain && typeof drain === 'object' ? (drain as Partial<DrainCounts>) : null;
 }
 
