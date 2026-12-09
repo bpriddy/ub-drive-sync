@@ -49,8 +49,14 @@ the window has committed. It proposes; review applies.
 
 - Triggered by Cloud Scheduler `drive-poll-<env>` in mode `forward-all`, on
   the cadence set in gub-admin (daily on dev); **Run now** on the same
-  gub-admin panel fires one immediately.
+  gub-admin panel fires one immediately. `forward-all` queues a `forward`
+  request per scope past its backfill, then runs the scheduler (D54, below),
+  where each window is one day of its scope.
 - A run drains its whole window: no chunking, no continuation chain.
+- A drive with a backfill line and no forward cursor starts its first
+  window from the line (D53).
+- The cursor moves to the window's end only after the batch merged and the
+  gates passed; a failed window is retried as the same window.
 - How a run works, the cadence per environment, and what changes under a
   weekly cadence: [drive-sync-operations.md](drive-sync-operations.md#forward-sync-after-bootstrap).
 
@@ -370,20 +376,10 @@ The per-entity loop runs in parallel via `runWithConcurrency`
 
 ---
 
-## The forward queue drain
+## The queue
 
-Forward requests (`mode = 'forward'`) still drain one by one in
-`processBackfillQueue` (`forward-all`, and `backfill-pending` after the
-scheduler), until forward sync moves onto the scheduler (D54 item E). Each:
-
-1. Claims a pending forward row via `SELECT ... FOR UPDATE SKIP LOCKED`
-   (never a scope that has a running row).
-2. Stamps `last_heartbeat_at = now()` at claim time and spawns a 5-min
-   heartbeat ticker.
-3. Runs one Activity window.
-4. On success: `status = 'completed'`. On a transient failure (3 attempts
-   max): back to pending with exponential backoff, retried in the same
-   execution. On a terminal failure: `status = 'failed'`.
+Every request, `bootstrap` and `forward` alike, runs on the scheduler (D54,
+below). The one-row-at-a-time drain (`processBackfillQueue`) is gone.
 
 ### Crash recovery
 
@@ -399,39 +395,63 @@ a new Backfill click can queue without waiting for stale-recovery.
 
 ## Scheduler mode (D54, ub-drive-sync#115)
 
-`main.js scheduler` is the backfill as ONE long-lived execution: it claims
-every pending `bootstrap` request and runs each scope's queue (D53) to its
-end in this process, many scopes at once, through the scheduler
-(`src/sched/core.ts`). `backfill-pending` (gub-admin's Backfill button)
-drains the forward requests first, then runs the same scheduler for the
-bootstrap requests. The one-day-per-row continuation chain is gone.
+ONE long-lived execution claims every pending request, `bootstrap` and
+`forward` alike, and runs them in this process, many scopes at once, through
+the scheduler (`src/sched/core.ts`): a backfill request runs its scope's
+queue (D53) to its end, a forward request runs its Activity window as one
+day. Three modes run it, all the same scheduler under the same lock:
+
+| Mode               | Who calls it                                            | What it does first                                                   |
+| ------------------ | ------------------------------------------------------- | -------------------------------------------------------------------- |
+| `forward-all`      | Cloud Scheduler `drive-poll-<env>`; gub-admin's Run now | Queues one `forward` request per scope past its backfill (see below) |
+| `backfill-pending` | gub-admin's per-account Backfill / Sync button          | Nothing: the button already queued a `bootstrap` or `forward` row    |
+| `scheduler`        | Operators (the trial)                                   | Nothing                                                              |
+
+The one-day-per-row continuation chain and the one-row-at-a-time forward
+drain are gone.
 
 - **One at a time.** A scheduler holds a Postgres session advisory lock
   (`hashtext('ub-drive-sync.scheduler')`) on its own single-connection
   PrismaClient for its whole run (`src/sched/instance-lock.ts`). Another
   execution that can't take it skips the scheduler and logs that another
-  scheduler is running (its idle claim picks up new requests). A SIGTERM
-  also stops new forward claims.
-- **Listing.** A claimed scope first lists the drives that have no queue
-  yet (H's page-by-page listing; at most 2 scopes list at once), before it
-  joins the scheduler, so a big first listing doesn't hold up other scopes.
+  scheduler is running (its idle claim picks up new requests, forward-all's
+  included).
+- **Preparing.** A claimed backfill scope first lists the drives that have
+  no queue yet (H's page-by-page listing; at most 2 scopes list at once),
+  before it joins the scheduler, so a big first listing doesn't hold up
+  other scopes. A claimed forward request first reads its Activity window
+  and the changed files' metadata (fetched `DRIVE_INFLIGHT_MAX` at a time,
+  each through the Drive limiter), outside that bound.
 - **Days.** A scope's days merge one at a time, oldest first; its next day
   opens only after the previous one drained. Every day loads the entity and
   the structure fresh (`openQueuedDay` in `src/backfill/run.ts`), reads its
   files as separate tasks, then merges (`DayBatch.merge`, the gates, the
   merged marker, the drain, the day's run row).
-- **Run rows.** The request's row is the scope's claim: it stays `running`
+- **Forward windows.** A forward request is one day of its scope, labelled
+  by the window's end date (`[sched.day]` uses it): its changed files are
+  read as file tasks (`openDayBatch`, propose mode, FILE_SLOTS shared with
+  the backfill), then its merge runs the batch merge and commits the window
+  (the gates, the edit stats, the cursor, the notify;
+  `src/forward/scope-source.ts`). The request's row is its run row: the
+  scan stamps it on its snapshots and proposals, and it completes with the
+  window's `files_processed` and log tail. No day row is written. A failed
+  read, merge or gate (or a failed window read) is retried after 60 s, then
+  120 s, as the same window (same end, same files: the cursor was held);
+  after 3 attempts the request fails.
+- **Run rows.** A backfill request's row is the scope's claim: it stays `running`
   for the scope's whole life in the execution, so nothing else (this
   process, another execution, `backfill-pending`) can claim the scope
   between two of its days. Every day gets its own `drive_sync_runs` row
   (requested by the system staff, at the request's `requested_at`, `day` set
   from creation), with `files_processed` and the day's log tail. The request
   completes when the queue is drained (its log ends with the days merged).
-- **Claims.** Rows are claimed in batches (`claimPendingRequests`: SKIP
-  LOCKED, oldest first, one per scope, never a scope that already has a
-  running row, never a day row) while fewer than `MAX_OPEN_SCOPES` scopes
-  are open. The forward drain's claim skips a running scope too. One
-  `updateMany` heartbeats every held row every 5 min. Stale rows are still
+- **Claims.** Rows of both modes are claimed in batches
+  (`claimPendingRequests`: SKIP LOCKED, oldest first, one per scope, never a
+  scope that already has a running row of either mode, never a day row)
+  while fewer than `MAX_OPEN_SCOPES` scopes are open. So a scope's forward
+  window and its backfill never run at once: whichever was requested first
+  runs, and the other waits for it. One `updateMany` heartbeats every held
+  row every 5 min. Stale rows are still
   reclaimed after 15 min: a stale day row fails, a stale request goes back
   to pending. With nothing claimed and nothing running for
   `SCHED_IDLE_EXIT_MS` the execution exits.
@@ -439,9 +459,10 @@ bootstrap requests. The one-day-per-row continuation chain is gone.
   (`drive_sync_runs_one_pending_per_scope`, gcp-universal-backend#368)
   allows one pending request per scope and mode. Every path that queues a
   row treats a violation as "already queued": a hand-back cancels its own
-  request and gives the queued one its place in line, the stale reclaim and
-  the forward retry fail their row with a note, and the forward-all enqueue
-  skips.
+  request and gives the queued one its place in line, the stale reclaim
+  fails its row with a note, and the forward-all enqueue skips (as it does
+  for a scope whose forward request is running), so running it twice queues
+  nothing new.
 - **Failures.** A day that fails before its merge wrote (a read, the merge
   or a gate) is retried after 60 s, then 120 s, as the same day on the same
   row (it was never drained). Once the merge has written, the row is marked
@@ -474,9 +495,8 @@ bootstrap requests. The one-day-per-row continuation chain is gone.
   merges first. DB writes hold one of `DB_CONNECTION_LIMIT` connections;
   the persist and drain transactions wait up to `PERSIST_TX_MAX_WAIT_MS`.
   `DRIVE_CALLS_PER_SEC` and `DRIVE_INFLIGHT_INITIAL` set the process's Drive
-  limiter for every mode, so they also apply to the forward drain and other
-  modes run with the same environment; only the scheduler adapts the
-  in-flight cap.
+  limiter for every mode, so they also apply to other modes run with the
+  same environment; only the scheduler adapts the in-flight cap.
 - **Ideas.** An account's idea merges run under a per-account lock, the
   Gemini match included (match-then-create must be atomic across its
   offices), so one account's merges queue behind one another.
@@ -488,7 +508,7 @@ Cloud Run passes only the mode, so the trial is set by env vars:
 | Variable                     | Meaning                                                                          |
 | ---------------------------- | -------------------------------------------------------------------------------- |
 | `SCHED_SCOPE_FILTER`         | Comma-separated account_drive or account ids: only those scopes are claimed.     |
-| `SCHED_MAX_DAYS`             | Stop a scope after this many merged days.                                        |
+| `SCHED_MAX_DAYS`             | Stop a backfill scope after this many merged days (forward runs its window).     |
 | `SCHED_STOP_AFTER_FULL_DAYS` | Stop a scope after this many merged days of at least `SCHED_FULL_DAY_MIN_FILES`. |
 | `SCHED_FULL_DAY_MIN_FILES`   | What counts as a full day (default 100 files).                                   |
 | `SCHED_IDLE_EXIT_MS`         | Exit after this long with nothing to do (default 60000).                         |
@@ -514,7 +534,8 @@ sparse phase alone, `SCHED_MAX_DAYS=10` instead. Tune `FILE_SLOTS`,
 
 ### Reading the output
 
-- `[sched.day] {json}`: one line per merged day: files, `readMs`,
+- `[sched.day] {json}`: one line per merged day (a forward window's day is
+  its end date): files, `readMs`,
   `mergeMs`, `meanBusySlots`, waits and idle time per resource, and the
   read-ahead headroom while it merged. `[sched.gap]` follows when the
   scope's next day opens; `[sched.util]` samples use against capacity every
@@ -596,8 +617,9 @@ src/drive/
   status-synthesis.ts           Per-entity synthesis prompt assembly
                                 (status_synthesis_v1), quad-output
                                 parsing, at-a-glance rendering.
-  backfill-queue.ts             Queue logic: the scheduler's claims, hand-
-                                back and day rows; the forward drain.
+  backfill-queue.ts             Queue logic: the scheduler's claims (both
+                                modes), hand-back and day rows, the stale
+                                reclaim, forward-all's enqueue.
   day-runs.ts                   The merged marker on a day's run row.
   orchestrator.ts               Older sync orchestrator (Drive Sync v1
                                 pre-Pattern-A days). Updates drive_last_run_at.
