@@ -12,7 +12,15 @@ vi.mock('../../logger', () => ({
 import { Aimd } from '../aimd';
 
 const make = (o: Partial<ConstructorParameters<typeof Aimd>[0]> = {}): Aimd =>
-  new Aimd({ name: 'gemini', initial: 8, min: 2, max: 10, successesPerStep: 3, ...o });
+  new Aimd({
+    name: 'gemini',
+    initial: 8,
+    min: 2,
+    max: 10,
+    successesPerStep: 3,
+    cooldownMs: 0,
+    ...o,
+  });
 
 beforeEach(() => infoLog.mockReset());
 
@@ -62,6 +70,19 @@ describe('Aimd', () => {
     a.onRateLimited();
     expect(seen).toEqual([4]);
     expect(capacityChanged).toHaveBeenLastCalledWith('gemini', 2, 'rate-limited');
+  });
+
+  it('halves once for a burst of rate limits inside the cooldown', () => {
+    let t = 1_000;
+    const a = make({ initial: 10, cooldownMs: 5_000, now: () => t });
+    for (let i = 0; i < 10; i++) a.onRateLimited();
+    expect(a.value).toBe(5);
+    t += 4_999;
+    a.onRateLimited();
+    expect(a.value).toBe(5);
+    t += 1;
+    a.onRateLimited();
+    expect(a.value).toBe(2);
   });
 
   it('rejects an initial value outside [min, max]', () => {

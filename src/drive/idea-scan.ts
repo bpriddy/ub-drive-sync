@@ -21,6 +21,9 @@
  */
 
 import { prisma } from '../prisma';
+import { config } from '../config';
+import { withDbConnection } from '../limits';
+import { withAccountLock } from '../sched/account-lock';
 import { accountFolderIds } from './scope';
 import { logger } from '../logger';
 import { extractIdeasFromFile, type ExtractedIdea } from './idea-extraction';
@@ -57,6 +60,30 @@ export interface IdeaScanContext {
   stats: IdeaScanStats;
   /** Lazy per-scan cache of the account's ideas; advanced in memory. */
   known: KnownIdea[] | null;
+  /**
+   * The account's idea generation `known` was loaded at (see
+   * mergeIdeaCandidates). Another scope's write moves the generation on and the
+   * cache is reloaded before the next merge.
+   */
+  knownGen?: number;
+}
+
+// ── One idea writer per account (D54) ───────────────────────────────────────
+//
+// Ideas are one pool per account across its offices (D48), and the scheduler
+// runs an account's office scopes at the same time. Two merges of one
+// account could each miss the other's new idea and create it twice, so every
+// merge of an account runs under the account's lock, and a cache loaded
+// before another scope wrote is reloaded. Within one scope the accept chain
+// already runs merges one at a time. The lock is held across the Gemini
+// match too: match-then-create must be atomic across the offices, so an
+// account's merges queue behind one another (other accounts don't wait).
+
+const accountGen = new Map<string, number>();
+
+/** The lock key: the account, which every office's scope shares. */
+function ideaAccountKey(ctx: IdeaScanContext): string {
+  return ctx.accountId ?? `folder:${ctx.accountExternalId}`;
 }
 
 export function createIdeaScanContext(args: {
@@ -131,7 +158,26 @@ export async function mergeIdeaCandidates(
   },
 ): Promise<void> {
   if (args.ideas.length === 0) return;
+  const key = ideaAccountKey(ctx);
+  await withAccountLock(`ideas:${key}`, async () => {
+    const gen = accountGen.get(key) ?? 0;
+    // Another scope of the account wrote ideas since this cache was loaded.
+    if (ctx.known !== null && ctx.knownGen !== gen) ctx.known = null;
+    ctx.knownGen = gen;
+    const wrote = await mergeUnderLock(ctx, args);
+    if (wrote) {
+      accountGen.set(key, gen + 1);
+      ctx.knownGen = gen + 1;
+    }
+  });
+}
 
+/** mergeIdeaCandidates' body, under the account's lock. Resolves true when it wrote. */
+async function mergeUnderLock(
+  ctx: IdeaScanContext,
+  args: Parameters<typeof mergeIdeaCandidates>[1],
+): Promise<boolean> {
+  let wrote = false;
   try {
     if (ctx.known === null) {
       ctx.known = (
@@ -180,46 +226,54 @@ export async function mergeIdeaCandidates(
           continue;
         }
         if (ctx.apply && !target.id.startsWith('dryrun:')) {
-          await prisma.$transaction([
-            prisma.idea.update({ where: { id: target.id }, data: { facets: mergedFacets } }),
-            prisma.ideaChange.create({
-              data: {
-                ideaId: target.id,
-                property: 'facets',
-                previousValueText: renderFacets(target.facets),
-                valueText: renderFacets(mergedFacets),
-                changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-              },
-            }),
-          ]);
+          await withDbConnection(() =>
+            prisma.$transaction([
+              prisma.idea.update({ where: { id: target.id }, data: { facets: mergedFacets } }),
+              prisma.ideaChange.create({
+                data: {
+                  ideaId: target.id,
+                  property: 'facets',
+                  previousValueText: renderFacets(target.facets),
+                  valueText: renderFacets(mergedFacets),
+                  changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
+                },
+              }),
+            ]),
+          );
         }
         target.facets = mergedFacets; // advance the in-memory memory
         ctx.stats.ideasUpdated += 1;
+        wrote = wrote || ctx.apply;
       } else {
         let newId = `dryrun:${ctx.stats.ideasCreated}`;
         if (ctx.apply) {
-          const created = await prisma.$transaction(async (tx) => {
-            const c = await tx.idea.create({
-              data: {
-                accountExternalId: ctx.accountExternalId,
-                ...(args.campaignExternalId ? { campaignExternalId: args.campaignExternalId } : {}),
-                name: idea.name,
-                facets: mergedFacets,
-                sourceFileId: args.file.id,
-              },
-            });
-            await tx.ideaChange.create({
-              data: {
-                ideaId: c.id,
-                property: 'facets',
-                previousValueText: null,
-                valueText: renderFacets(mergedFacets),
-                changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-              },
-            });
-            return c;
-          });
+          const created = await withDbConnection(() =>
+            prisma.$transaction(async (tx) => {
+              const c = await tx.idea.create({
+                data: {
+                  accountExternalId: ctx.accountExternalId,
+                  ...(args.campaignExternalId
+                    ? { campaignExternalId: args.campaignExternalId }
+                    : {}),
+                  name: idea.name,
+                  facets: mergedFacets,
+                  sourceFileId: args.file.id,
+                },
+              });
+              await tx.ideaChange.create({
+                data: {
+                  ideaId: c.id,
+                  property: 'facets',
+                  previousValueText: null,
+                  valueText: renderFacets(mergedFacets),
+                  changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
+                },
+              });
+              return c;
+            }, txOptions()),
+          );
           newId = created.id;
+          wrote = true;
         }
         ctx.known.push({ id: newId, name: idea.name, facets: mergedFacets });
         ctx.stats.ideasCreated += 1;
@@ -227,9 +281,18 @@ export async function mergeIdeaCandidates(
     }
   } catch (err) {
     ctx.stats.ideaErrors += 1;
+    // A failed write may have half-landed: have the next merge reload.
+    wrote = wrote || ctx.apply;
     logger.warn(
       { err, fileId: args.file.id, fileName: args.file.name },
       '[drive.idea-scan] idea merge failed for file — observations unaffected',
     );
   }
+  return wrote;
+}
+
+/** The scheduler's wait for a pooled connection (D54); unset (a unit suite): Prisma's default. */
+function txOptions(): { maxWait?: number } {
+  const maxWait = (config as { PERSIST_TX_MAX_WAIT_MS?: number }).PERSIST_TX_MAX_WAIT_MS;
+  return maxWait === undefined ? {} : { maxWait };
 }

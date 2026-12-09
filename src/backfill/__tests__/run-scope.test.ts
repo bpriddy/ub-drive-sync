@@ -32,6 +32,8 @@ const db = vi.hoisted(() => ({
   rows: [] as Row[],
   drives: new Map<string, Record<string, unknown>>(),
   nextId: 0,
+  mergedRun: null as null | { id: string; status: string; logSummary: string },
+  completedRuns: [] as string[],
 }));
 
 const m = vi.hoisted(() => ({
@@ -50,9 +52,10 @@ vi.mock('../../prisma', () => {
       : (where.accountDriveId?.in ?? []).includes(r.accountDriveId);
   const table = {
     findMany: async (q: {
-      where: { accountDriveId: { in: string[] }; day?: Date };
+      where: { accountDriveId?: { in: string[] }; day?: Date; id?: { in: string[] } };
       distinct?: string[];
     }) => {
+      if (q.where.id) return db.rows.filter((r) => q.where.id!.in.includes(r.id));
       let rows = db.rows.filter(inDrives(q.where));
       if (q.where.day) rows = rows.filter((r) => r.day.getTime() === q.where.day!.getTime());
       rows.sort((a, b) => a.accountDriveId.localeCompare(b.accountDriveId) || a.part - b.part);
@@ -66,7 +69,7 @@ vi.mock('../../prisma', () => {
       }
       return rows;
     },
-    findFirst: async (q: { where: { accountDriveId: { in: string[] } } }) =>
+    findFirst: async (q: { where: { accountDriveId: { in: string[] } | string } }) =>
       db.rows.filter(inDrives(q.where)).sort((a, b) => a.day.getTime() - b.day.getTime())[0] ??
       null,
     aggregate: async (q: { where: { accountDriveId: { in: string[] } } }) => {
@@ -81,14 +84,36 @@ vi.mock('../../prisma', () => {
     createMany: async (q: { data: Array<Omit<Row, 'id'>> }) => {
       for (const r of q.data) db.rows.push({ ...r, id: `row-${db.nextId++}` });
     },
-    deleteMany: async (q: { where: { id: { in: string[] } } }) => {
-      db.rows = db.rows.filter((r) => !q.where.id.in.includes(r.id));
+    deleteMany: async (q: {
+      where: { id?: { in: string[] }; accountDriveId?: string; accountDrive?: unknown };
+    }) => {
+      const before = db.rows.length;
+      if (q.where.id) db.rows = db.rows.filter((r) => !q.where.id!.in.includes(r.id));
+      // discardPartialQueue: only while the drive has no line.
+      else if (!db.drives.get(q.where.accountDriveId!)?.['backfillLine']) {
+        db.rows = db.rows.filter((r) => r.accountDriveId !== q.where.accountDriveId);
+      }
+      return { count: before - db.rows.length };
     },
   };
+  const driveLine = async (q: { where: { id: string } }) => ({
+    backfillLine: (db.drives.get(q.where.id)?.['backfillLine'] as Date | undefined) ?? null,
+  });
   const client = {
     campaignPiece: { findMany: async () => [] },
+    // A day the scheduler merged but never drained (D54), when a test sets one.
+    driveSyncRun: {
+      findFirst: async () => db.mergedRun,
+      update: async () => ({}),
+      updateMany: async () => {
+        db.completedRuns.push(db.mergedRun!.id);
+        return { count: 1 };
+      },
+    },
     accountDriveBackfillFileList: table,
     accountDrive: {
+      findUnique: driveLine,
+      findUniqueOrThrow: driveLine,
       update: async (q: { where: { id: string }; data: Record<string, unknown> }) => {
         db.drives.set(q.where.id, { ...(db.drives.get(q.where.id) ?? {}), ...q.data });
       },
@@ -101,6 +126,10 @@ vi.mock('../entity', () => ({ loadEntity: m.loadEntity }));
 vi.mock('../discovery', () => ({
   gatherFilesAuto: m.gatherFilesAuto,
   gatherFilesRecursive: vi.fn(),
+  // The queue's listing (D54 H): the same files, as one page.
+  gatherFilePagesAuto: async function* (folderId: string, label: string) {
+    yield await m.gatherFilesAuto(folderId, label, false);
+  },
 }));
 vi.mock('../../drive/client', () => ({ driveStartTime: m.driveStartTime }));
 vi.mock('../structure-stage', () => ({ resolveAccountStructure: m.resolveAccountStructure }));
@@ -215,6 +244,8 @@ beforeEach(() => {
   db.rows = [];
   db.drives = new Map();
   db.nextId = 0;
+  db.mergedRun = null;
+  db.completedRuns = [];
   filesByFolder = {};
   m.gatherFilesAuto.mockImplementation(async (folderId: string) => filesByFolder[folderId] ?? []);
   m.driveStartTime.mockResolvedValue('2015-01-01T00:00:00.000Z');
@@ -336,6 +367,58 @@ describe('two drives of one office, one timeline, on the queue', () => {
 
     expect(queued('a')).toEqual(['2024-03-02', '2024-03-03']);
     expect(driveState('a').cursor).toBeNull();
+  });
+
+  it('a partial queue (rows, no line) is discarded and the drive listed again (D54 H)', async () => {
+    db.rows.push({
+      id: 'partial',
+      accountDriveId: 'a',
+      day: new Date('2024-03-01T00:00:00Z'),
+      part: 0,
+      files: [file('stale', '2024-03-01')],
+    });
+    filesByFolder = { 'folder-a': [file('a1', '2024-03-02'), file('a2', '2024-03-03')] };
+    m.loadEntity.mockResolvedValue(ctxWith([drive('a')]));
+
+    await runBackfill(ARGS);
+
+    expect(m.gatherFilesAuto.mock.calls.map((c) => c[0])).toEqual(['folder-a']);
+    expect(scanned()).toEqual([{ day: '2024-03-02', ids: ['a1'] }]);
+    expect(queued('a')).toEqual(['2024-03-03']);
+    expect(driveState('a').line).toBe(TODAY);
+  });
+
+  it('a day the scheduler merged but never drained is only drained (D54 marker)', async () => {
+    const a = drive('a', { backfillLine: '2026-01-01' });
+    db.rows.push(
+      {
+        id: 'merged-row',
+        accountDriveId: 'a',
+        day: new Date('2024-03-02T00:00:00Z'),
+        part: 0,
+        files: [file('a1', '2024-03-02')],
+      },
+      {
+        id: 'later-row', // queued for the date after the merge (a drive linked later)
+        accountDriveId: 'a',
+        day: new Date('2024-03-02T00:00:00Z'),
+        part: 1,
+        files: [file('a9', '2024-03-02')],
+      },
+    );
+    db.mergedRun = {
+      id: 'old-day-run',
+      status: 'failed',
+      logSummary: '[merged] 2024-03-02 rows=merged-row\nthe drain failed',
+    };
+    m.loadEntity.mockResolvedValue(ctxWith([a]));
+
+    const result = await runBackfill(ARGS);
+
+    expect(m.processBatch).not.toHaveBeenCalled();
+    expect(db.rows.map((r) => r.id)).toEqual(['later-row']);
+    expect(db.completedRuns).toEqual(['old-day-run']);
+    expect(result).toMatchObject({ day: '2024-03-02', scansProcessed: 1 });
   });
 
   it('a dryrun writes no queue and walks the drive in memory', async () => {

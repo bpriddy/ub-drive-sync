@@ -3,6 +3,7 @@
 import { z } from 'zod';
 import { prisma } from '../prisma';
 import { config } from '../config';
+import { withDbConnection } from '../limits';
 import {
   ACCOUNT_WRITABLE_FIELDS,
   CAMPAIGN_WRITABLE_FIELDS,
@@ -274,16 +275,18 @@ async function persistPieceTarget(
   synthesizedMarkdown: string,
   synthesizedSensitiveMarkdown: string | null,
 ): Promise<void> {
-  await prisma.campaignPiece.update({
-    where: { id: pieceId },
-    data: {
-      statusMarkdown: synthesizedMarkdown,
-      ...(synthesizedSensitiveMarkdown !== null
-        ? { statusSensitiveMarkdown: synthesizedSensitiveMarkdown }
-        : {}),
-      driveLastRunAt: new Date(),
-    },
-  });
+  await withDbConnection(() =>
+    prisma.campaignPiece.update({
+      where: { id: pieceId },
+      data: {
+        statusMarkdown: synthesizedMarkdown,
+        ...(synthesizedSensitiveMarkdown !== null
+          ? { statusSensitiveMarkdown: synthesizedSensitiveMarkdown }
+          : {}),
+        driveLastRunAt: new Date(),
+      },
+    }),
+  );
 }
 
 /**
@@ -348,17 +351,25 @@ async function persistRecordTarget(args: {
       : []),
   ];
 
-  await prisma.$transaction(async (tx) => {
-    await writeRecord(tx, entityType, entityId, officeId, columnUpdates);
-    for (const c of changes) {
-      const row = { ...c, officeId, changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID };
-      if (entityType === 'account') {
-        await tx.accountChange.create({ data: { accountId: entityId, ...row } });
-      } else {
-        await tx.campaignChange.create({ data: { campaignId: entityId, ...row } });
-      }
-    }
-  });
+  // One pooled connection for the transaction (limits().db, D54), and a wait
+  // for it longer than Prisma's 2 s default: with many days merging at once
+  // the pool can be busy for a while, and a timeout here fails the day.
+  await withDbConnection(() =>
+    prisma.$transaction(
+      async (tx) => {
+        await writeRecord(tx, entityType, entityId, officeId, columnUpdates);
+        for (const c of changes) {
+          const row = { ...c, officeId, changedBy: DRIVE_SYNC_SYSTEM_STAFF_ID };
+          if (entityType === 'account') {
+            await tx.accountChange.create({ data: { accountId: entityId, ...row } });
+          } else {
+            await tx.campaignChange.create({ data: { campaignId: entityId, ...row } });
+          }
+        }
+      },
+      { maxWait: config.PERSIST_TX_MAX_WAIT_MS },
+    ),
+  );
 }
 
 async function persistNewCampaignTarget(args: {
@@ -387,16 +398,18 @@ async function persistNewCampaignTarget(args: {
   // The campaign itself is identity, shared by every office. An office's
   // drive gives it only its name and folder; the fields and markdown go on
   // that office's record.
-  const created = await prisma.campaign.create({
-    data: {
-      name: args.campaignName.trim(),
-      accountId,
-      createdBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
-      driveFolderId: args.driveFolderId,
-      driveFolderPath: args.driveFolderPath,
-    },
-    select: { id: true },
-  });
+  const created = await withDbConnection(() =>
+    prisma.campaign.create({
+      data: {
+        name: args.campaignName.trim(),
+        accountId,
+        createdBy: DRIVE_SYNC_SYSTEM_STAFF_ID,
+        driveFolderId: args.driveFolderId,
+        driveFolderPath: args.driveFolderPath,
+      },
+      select: { id: true },
+    }),
+  );
   await persistRecordTarget({
     entityType: 'campaign',
     entityId: created.id,

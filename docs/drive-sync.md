@@ -20,10 +20,11 @@ One-time per account. Walks **every file** currently in the account's
 Drive root, processes each file once on the calendar day of its
 **`modifiedTime`**, and stamps observations with that day.
 
-- Triggered by clicking **Backfill** in gub-admin's Data Sources page.
-- Chunked across Cloud Run Job executions — each chunk processes one
-  active day. A continuation chain self-triggers until the cursor catches
-  up to today.
+- Triggered by clicking **Backfill** in gub-admin's Data Sources page
+  (`backfill-pending`).
+- Runs on the scheduler (D54, below): one long-lived execution takes each
+  claimed scope's queued days one after another, oldest first, until its
+  queue is drained.
 - Sets `accounts.drive_bootstrap_completed_at` when complete. After that,
   forward sync takes over.
 
@@ -32,9 +33,9 @@ once, on the date of its most recent edit. Synthesis sees observations in
 temporal order — newer entries naturally supersede older ones in the
 status_markdown.
 
-**Why one day per chunk?** Cursor advancement is unambiguous, persist
-failures don't lose multi-day work, the chain mechanic is the same as
-forward sync (mode dispatch in the queue). Locked.
+**Why one day at a time?** Cursor advancement is unambiguous and a failed
+persist doesn't lose multi-day work: each day merges, then drains, before
+the scope's next day opens.
 
 ### Forward sync
 
@@ -117,17 +118,11 @@ For ONE chunk (one Cloud Run Job execution):
                           └──────────────┬───────────────────────────┘
                                          │
                           ┌──────────────▼───────────────────────────┐
-                          │ Queue: if allRemaining + not complete:   │
-                          │   - write continuation row               │
-                          │   - call Cloud Run Admin API to fire     │
-                          │     a fresh Job execution                │
-                          │ Otherwise: exit                          │
+                          │ Scheduler: the scope's next day opens    │
+                          │ (entity and structure re-loaded from the │
+                          │ DB), until its queue is drained          │
                           └──────────────────────────────────────────┘
 ```
-
-The chain continues until the cursor reaches today (or no more active
-days exist). Each continuation is a fresh Job execution that re-loads
-state from the DB, including the cache columns.
 
 ---
 
@@ -138,54 +133,55 @@ migration (`20260610100000_drive_bootstrap_cache`).
 
 ### `accounts` (drive-sync fields only)
 
-| Column | Type | Purpose |
-|---|---|---|
-| `drive_folder_id` | TEXT | Root folder of this account's Drive tree |
-| `drive_last_run_at` | TIMESTAMPTZ | Wall-clock of the latest sync run (bootstrap or forward) touching this account |
-| `drive_bootstrap_cursor` | DATE | Latest completed modifiedTime day in the bootstrap walk. NULL = bootstrap hasn't started. |
-| `drive_bootstrap_completed_at` | TIMESTAMPTZ | Set ONCE when bootstrap catches the cursor up to today. After this, forward sync owns the account. |
-| `drive_last_synced_at` | TIMESTAMPTZ | Latest completed forward sync. NULL until first forward chunk. |
-| `drive_activity_page_token` | TEXT | Legacy, unused by the Activity-driven forward driver: its cursor is `drive_forward_cursor_at` (TIMESTAMPTZ, the end of the last committed window). |
-| `drive_structure_classification` | JSONB | Cached `{ fingerprint, entityMap, folders, ... }`. Built by bootstrap chunk #1; reused by chunks 2..N. SURVIVES bootstrap completion; forward sync re-uses with hash invalidation. |
-| `drive_bootstrap_files` | JSONB | Deprecated (D53): the old single saved file list. No longer read; replaced by the backfill queue below. |
-| `status_markdown` | TEXT | Synthesized human-readable summary (general bullets) |
-| `status_sensitive_markdown` | TEXT | Synthesized summary, sensitive tier (per D29) |
+| Column                           | Type        | Purpose                                                                                                                                                                            |
+| -------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `drive_folder_id`                | TEXT        | Root folder of this account's Drive tree                                                                                                                                           |
+| `drive_last_run_at`              | TIMESTAMPTZ | Wall-clock of the latest sync run (bootstrap or forward) touching this account                                                                                                     |
+| `drive_bootstrap_cursor`         | DATE        | Latest completed modifiedTime day in the bootstrap walk. NULL = bootstrap hasn't started.                                                                                          |
+| `drive_bootstrap_completed_at`   | TIMESTAMPTZ | Set ONCE when bootstrap catches the cursor up to today. After this, forward sync owns the account.                                                                                 |
+| `drive_last_synced_at`           | TIMESTAMPTZ | Latest completed forward sync. NULL until first forward chunk.                                                                                                                     |
+| `drive_activity_page_token`      | TEXT        | Legacy, unused by the Activity-driven forward driver: its cursor is `drive_forward_cursor_at` (TIMESTAMPTZ, the end of the last committed window).                                 |
+| `drive_structure_classification` | JSONB       | Cached `{ fingerprint, entityMap, folders, ... }`. Built by bootstrap chunk #1; reused by chunks 2..N. SURVIVES bootstrap completion; forward sync re-uses with hash invalidation. |
+| `drive_bootstrap_files`          | JSONB       | Deprecated (D53): the old single saved file list. No longer read; replaced by the backfill queue below.                                                                            |
+| `status_markdown`                | TEXT        | Synthesized human-readable summary (general bullets)                                                                                                                               |
+| `status_sensitive_markdown`      | TEXT        | Synthesized summary, sensitive tier (per D29)                                                                                                                                      |
 
 ### `campaigns` (drive-sync fields only)
 
-| Column | Type | Purpose |
-|---|---|---|
-| `drive_folder_id` | TEXT | Optional: the campaign's specific subfolder, used for structure classification |
-| `drive_folder_path` | TEXT | Human-readable breadcrumb from account root |
-| `drive_last_run_at` | TIMESTAMPTZ | Wall-clock of the latest run that updated this campaign's status_markdown |
-| `status_markdown` | TEXT | Per-campaign synthesized summary |
-| `status_sensitive_markdown` | TEXT | Per-campaign sensitive tier |
+| Column                      | Type        | Purpose                                                                        |
+| --------------------------- | ----------- | ------------------------------------------------------------------------------ |
+| `drive_folder_id`           | TEXT        | Optional: the campaign's specific subfolder, used for structure classification |
+| `drive_folder_path`         | TEXT        | Human-readable breadcrumb from account root                                    |
+| `drive_last_run_at`         | TIMESTAMPTZ | Wall-clock of the latest run that updated this campaign's status_markdown      |
+| `status_markdown`           | TEXT        | Per-campaign synthesized summary                                               |
+| `status_sensitive_markdown` | TEXT        | Per-campaign sensitive tier                                                    |
 
 ### `drive_sync_runs`
 
 Queue of bootstrap + forward runs.
 
-| Column | Type | Purpose |
-|---|---|---|
-| `id` | UUID PK | |
-| `account_id` | UUID FK | |
-| `mode` | TEXT | `'bootstrap'` \| `'forward'` (CHECK constraint enforced) |
-| `status` | TEXT | `'pending'` \| `'running'` \| `'completed'` \| `'failed'` |
-| `requested_by` | UUID FK staff | Human staff for operator clicks; system-staff UUID for continuation rows |
-| `requested_at` | TIMESTAMPTZ | When the row was written |
-| `started_at` | TIMESTAMPTZ | When claim happened (status → running) |
-| `completed_at` | TIMESTAMPTZ | Terminal time |
-| `last_heartbeat_at` | TIMESTAMPTZ | Liveness pulse; engine updates every 5 min while running |
-| `attempts` | INT | SKIP-LOCKED claim increments; terminal failure at MAX_ATTEMPTS=3 |
-| `next_attempt_at` | TIMESTAMPTZ | Earliest re-claim after transient failure (exponential backoff) |
-| `all_remaining` | BOOL | True → after this chunk, queue another in the same mode if work remains |
-| `files_processed` | INT | Files processed in this chunk |
-| `activity_page_token_in` | TEXT | Legacy, unused by the Activity-driven forward driver |
-| `activity_page_token_out` | TEXT | Legacy, unused by the Activity-driven forward driver |
-| `error_message` | TEXT | Last failure detail — written on transient retries and stale reclaims as well as terminal failure, and not cleared on later success, so a completed row can still show an old failure (known quirk) |
-| `log_summary` | TEXT | Last ~40 lines / 2KB of engine stdout |
+| Column                    | Type          | Purpose                                                                                                                                                                                             |
+| ------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                      | UUID PK       |                                                                                                                                                                                                     |
+| `account_id`              | UUID FK       |                                                                                                                                                                                                     |
+| `mode`                    | TEXT          | `'bootstrap'` \| `'forward'` (CHECK constraint enforced)                                                                                                                                            |
+| `status`                  | TEXT          | `'pending'` \| `'running'` \| `'completed'` \| `'failed'`                                                                                                                                           |
+| `requested_by`            | UUID FK staff | Human staff for operator clicks; system-staff UUID for scheduler day rows                                                                                                                           |
+| `requested_at`            | TIMESTAMPTZ   | When the row was written                                                                                                                                                                            |
+| `started_at`              | TIMESTAMPTZ   | When claim happened (status → running)                                                                                                                                                              |
+| `completed_at`            | TIMESTAMPTZ   | Terminal time                                                                                                                                                                                       |
+| `last_heartbeat_at`       | TIMESTAMPTZ   | Liveness pulse; engine updates every 5 min while running                                                                                                                                            |
+| `attempts`                | INT           | SKIP-LOCKED claim increments; terminal failure at MAX_ATTEMPTS=3                                                                                                                                    |
+| `next_attempt_at`         | TIMESTAMPTZ   | Earliest re-claim after transient failure (exponential backoff)                                                                                                                                     |
+| `all_remaining`           | BOOL          | True → after this chunk, queue another in the same mode if work remains                                                                                                                             |
+| `files_processed`         | INT           | Files processed in this chunk                                                                                                                                                                       |
+| `activity_page_token_in`  | TEXT          | Legacy, unused by the Activity-driven forward driver                                                                                                                                                |
+| `activity_page_token_out` | TEXT          | Legacy, unused by the Activity-driven forward driver                                                                                                                                                |
+| `error_message`           | TEXT          | Last failure detail — written on transient retries and stale reclaims as well as terminal failure, and not cleared on later success, so a completed row can still show an old failure (known quirk) |
+| `log_summary`             | TEXT          | Last ~40 lines / 2KB of engine stdout                                                                                                                                                               |
 
 Indexes:
+
 - `drive_sync_runs_pickup_idx` on `(status, next_attempt_at, requested_at)` — claim
 - `drive_sync_runs_history_idx` on `(account_id, requested_at DESC)` — UI
 - `drive_sync_runs_heartbeat_idx` on `(status, last_heartbeat_at)` — partial — stale-recovery scan
@@ -241,8 +237,8 @@ files are queued (D53), so chunks 2..N skip the prelude.
 ```jsonc
 {
   "fingerprint": "sha256-hex-of-canonical-folder-list",
-  "entityMap": { /* classifyFolders output */ },
-  "folders": [ /* gatherFolders output */ ]
+  "entityMap": {/* classifyFolders output */},
+  "folders": [/* gatherFolders output */],
 }
 ```
 
@@ -342,6 +338,7 @@ For every file in the day's bucket:
 
 `routeCampaignObs` (in `src/backfill/routing.ts`) places each campaign
 observation into:
+
 - **`existing:<campaignId>`** — name matched a known campaign, or the
   file's folder is owned by an existing campaign
 - **`new:<folderId>`** — folder is structure-discovered new candidate
@@ -373,41 +370,163 @@ The per-entity loop runs in parallel via `runWithConcurrency`
 
 ---
 
-## Continuation chain
+## The forward queue drain
 
-Chunking across Cloud Run Job executions is the Pattern-A standalone
-sync pattern (`project_standalone_job_pattern.md`). Each chunk:
+Forward requests (`mode = 'forward'`) still drain one by one in
+`processBackfillQueue` (`forward-all`, and `backfill-pending` after the
+scheduler), until forward sync moves onto the scheduler (D54 item E). Each:
 
-1. Claims a `pending` row via `SELECT ... FOR UPDATE SKIP LOCKED`.
-2. Stamps `last_heartbeat_at = now()` at claim time.
-3. Spawns a 5-min heartbeat ticker for liveness.
-4. Runs the engine for one day (bootstrap) / one Activity window (forward).
-5. On success:
-   - Updates `status = 'completed'`, `files_processed`, etc.
-   - If `all_remaining = true` AND not yet caught up: writes a fresh
-     `pending` row with the same mode, then calls Cloud Run Admin API to
-     fire a new Job execution.
-6. On transient failure (3 attempts max): re-pending with exponential
-   backoff.
-7. On terminal failure: `status = 'failed'` with error message.
+1. Claims a pending forward row via `SELECT ... FOR UPDATE SKIP LOCKED`
+   (never a scope that has a running row).
+2. Stamps `last_heartbeat_at = now()` at claim time and spawns a 5-min
+   heartbeat ticker.
+3. Runs one Activity window.
+4. On success: `status = 'completed'`. On a transient failure (3 attempts
+   max): back to pending with exponential backoff, retried in the same
+   execution. On a terminal failure: `status = 'failed'`.
 
 ### Crash recovery
 
-`reclaimStaleRunning` runs at the top of every Job invocation. Rows whose
-`last_heartbeat_at` is older than `STALE_RUNNING_MS = 15min` (3× the 5-min
-heartbeat interval) get reset to `pending`. Legacy rows without a
-heartbeat fall back to `started_at`.
+`reclaimStaleRunning` runs at the top of every execution (and every few
+minutes in the scheduler). A row whose `last_heartbeat_at` is older than
+`STALE_RUNNING_MS = 15min` (3× the 5-min heartbeat interval) is reclaimed: a
+request goes back to `pending`, a scheduler day row (its `day` set) fails.
+Legacy rows without a heartbeat fall back to `started_at`.
 
 Cancelling a stuck row from the gub-admin UI (the **✕** button)
 short-circuits this — operator forces the row to `failed` immediately so
 a new Backfill click can queue without waiting for stale-recovery.
 
-### Concurrency safety
+## Scheduler mode (D54, ub-drive-sync#115)
 
-The Cloud Run Job has `--parallelism=1`, so only one Job execution per
-account at a time. The drain loop within an execution breaks after a
-continuation fires (`continuationFired = true`) to avoid racing the
-cold-started successor for the row it just wrote.
+`main.js scheduler` is the backfill as ONE long-lived execution: it claims
+every pending `bootstrap` request and runs each scope's queue (D53) to its
+end in this process, many scopes at once, through the scheduler
+(`src/sched/core.ts`). `backfill-pending` (gub-admin's Backfill button)
+drains the forward requests first, then runs the same scheduler for the
+bootstrap requests. The one-day-per-row continuation chain is gone.
+
+- **One at a time.** A scheduler holds a Postgres session advisory lock
+  (`hashtext('ub-drive-sync.scheduler')`) on its own single-connection
+  PrismaClient for its whole run (`src/sched/instance-lock.ts`). Another
+  execution that can't take it skips the scheduler and logs that another
+  scheduler is running (its idle claim picks up new requests). A SIGTERM
+  also stops new forward claims.
+- **Listing.** A claimed scope first lists the drives that have no queue
+  yet (H's page-by-page listing; at most 2 scopes list at once), before it
+  joins the scheduler, so a big first listing doesn't hold up other scopes.
+- **Days.** A scope's days merge one at a time, oldest first; its next day
+  opens only after the previous one drained. Every day loads the entity and
+  the structure fresh (`openQueuedDay` in `src/backfill/run.ts`), reads its
+  files as separate tasks, then merges (`DayBatch.merge`, the gates, the
+  merged marker, the drain, the day's run row).
+- **Run rows.** The request's row is the scope's claim: it stays `running`
+  for the scope's whole life in the execution, so nothing else (this
+  process, another execution, `backfill-pending`) can claim the scope
+  between two of its days. Every day gets its own `drive_sync_runs` row
+  (requested by the system staff, at the request's `requested_at`, `day` set
+  from creation), with `files_processed` and the day's log tail. The request
+  completes when the queue is drained (its log ends with the days merged).
+- **Claims.** Rows are claimed in batches (`claimPendingRequests`: SKIP
+  LOCKED, oldest first, one per scope, never a scope that already has a
+  running row, never a day row) while fewer than `MAX_OPEN_SCOPES` scopes
+  are open. The forward drain's claim skips a running scope too. One
+  `updateMany` heartbeats every held row every 5 min. Stale rows are still
+  reclaimed after 15 min: a stale day row fails, a stale request goes back
+  to pending. With nothing claimed and nothing running for
+  `SCHED_IDLE_EXIT_MS` the execution exits.
+- **One pending request per scope.** A unique index
+  (`drive_sync_runs_one_pending_per_scope`, gcp-universal-backend#368)
+  allows one pending request per scope and mode. Every path that queues a
+  row treats a violation as "already queued": a hand-back cancels its own
+  request and gives the queued one its place in line, the stale reclaim and
+  the forward retry fail their row with a note, and the forward-all enqueue
+  skips.
+- **Failures.** A day that fails before its merge wrote (a read, the merge
+  or a gate) is retried after 60 s, then 120 s, as the same day on the same
+  row (it was never drained). Once the merge has written, the row is marked
+  merged before the drain: the first line of its `log_summary` is
+  `[merged] <day> rows=<queue row ids>` (no schema change;
+  `src/drive/day-runs.ts`). A failed drain is retried as the drain only,
+  with its own retries, in the process from the plan it kept, or after a
+  crash from the marker (`takeOverMergedDay`, also honoured by the CLI
+  `runBackfill`). Only the scope's latest row for the date counts, and only
+  its named queue rows still queued are drained: rows queued for that date
+  later (a drive linked since) open as a normal day. A crash in the middle of a merge still
+  merges the day again, as the one-day path does. A failed open (the DB,
+  the structure) is retried the same way. After 3 attempts the rows fail
+  and the scope stops; others carry on. The exit code is 1 when any scope
+  failed (`exit-code.ts`).
+- **Stopping.** On SIGTERM, or at exit, nothing new starts and the running
+  tasks get up to 8 s. Each scope with nothing running is then handed back
+  in one transaction: its request pending at its old place in line, its
+  open day row failed, its queue intact. A scope whose task outlives that is
+  never handed back under it: its request stays `running` and the stale
+  reclaim hands it back once the process is gone. Either way a scope ends
+  with exactly one pending request.
+- **Limits.** File reads start only when their resources have room: the
+  file slots (`FILE_SLOTS`), the paced APIs (a Sheets file doesn't start
+  while another one is still waiting to get its call through a busy pacer),
+  Drive's in-flight cap (`DRIVE_INFLIGHT_INITIAL`, adapted up to
+  `DRIVE_INFLIGHT_MAX`, halved on a 429 at most once per 5 s), the download
+  budget (`DOWNLOAD_INFLIGHT_BYTES`), and Google-native reads in flight
+  (`NATIVE_READS_MAX`, default 16). Gemini (`GEMINI_CONCURRENCY_*`) serves
+  merges first. DB writes hold one of `DB_CONNECTION_LIMIT` connections;
+  the persist and drain transactions wait up to `PERSIST_TX_MAX_WAIT_MS`.
+  `DRIVE_CALLS_PER_SEC` and `DRIVE_INFLIGHT_INITIAL` set the process's Drive
+  limiter for every mode, so they also apply to the forward drain and other
+  modes run with the same environment; only the scheduler adapts the
+  in-flight cap.
+- **Ideas.** An account's idea merges run under a per-account lock, the
+  Gemini match included (match-then-create must be atomic across its
+  offices), so one account's merges queue behind one another.
+
+### Trial controls
+
+Cloud Run passes only the mode, so the trial is set by env vars:
+
+| Variable                     | Meaning                                                                          |
+| ---------------------------- | -------------------------------------------------------------------------------- |
+| `SCHED_SCOPE_FILTER`         | Comma-separated account_drive or account ids: only those scopes are claimed.     |
+| `SCHED_MAX_DAYS`             | Stop a scope after this many merged days.                                        |
+| `SCHED_STOP_AFTER_FULL_DAYS` | Stop a scope after this many merged days of at least `SCHED_FULL_DAY_MIN_FILES`. |
+| `SCHED_FULL_DAY_MIN_FILES`   | What counts as a full day (default 100 files).                                   |
+| `SCHED_IDLE_EXIT_MS`         | Exit after this long with nothing to do (default 60000).                         |
+
+A scope stopped by a trial limit goes back to `pending` with its queue
+intact; the next execution carries on from its next day. Its sparse days
+before the full ones run along the way: the queue is oldest first.
+
+**The Starbucks trial** (10 days of 100+ files, after the sparse days before
+them):
+
+```sh
+SCHED_SCOPE_FILTER=<GLBL-Starbucks account_drive id> \
+SCHED_STOP_AFTER_FULL_DAYS=10 SCHED_FULL_DAY_MIN_FILES=100 \
+SCHED_IDLE_EXIT_MS=60000 \
+node dist/src/main.js scheduler
+```
+
+The scope needs a pending `bootstrap` request (the Backfill button). For the
+sparse phase alone, `SCHED_MAX_DAYS=10` instead. Tune `FILE_SLOTS`,
+`GEMINI_CONCURRENCY_INITIAL`, `DRIVE_CALLS_PER_SEC`, `DRIVE_INFLIGHT_*`,
+`DOWNLOAD_INFLIGHT_BYTES` and `DB_CONNECTION_LIMIT` between the phases.
+
+### Reading the output
+
+- `[sched.day] {json}`: one line per merged day: files, `readMs`,
+  `mergeMs`, `meanBusySlots`, waits and idle time per resource, and the
+  read-ahead headroom while it merged. `[sched.gap]` follows when the
+  scope's next day opens; `[sched.util]` samples use against capacity every
+  minute. Fields, and a `jq` summary by size band:
+  [scheduler-metrics.md](scheduler-metrics.md).
+- `[limits.adapt]`: an adaptive limit (Gemini, Drive) moved.
+- `[sched.run] {json}`: once, at exit: per scope its end (`done`,
+  `trial-stopped`, `failed`, `not-on-queue`, `released` when handed back at
+  the stop, or `running` when a task outlived the stop grace),
+  days merged and failed, and days per hour; the totals; and the process's
+  peak RSS (`peakRssMiB`).
+- Each day's run row carries that day's own log tail and phase summary.
 
 ---
 
@@ -477,9 +596,9 @@ src/drive/
   status-synthesis.ts           Per-entity synthesis prompt assembly
                                 (status_synthesis_v1), quad-output
                                 parsing, at-a-glance rendering.
-  backfill-queue.ts             Queue logic: claim, drain, continuation,
-                                heartbeat ticker, scheduleContinuation
-                                via Cloud Run Admin API.
+  backfill-queue.ts             Queue logic: the scheduler's claims, hand-
+                                back and day rows; the forward drain.
+  day-runs.ts                   The merged marker on a day's run row.
   orchestrator.ts               Older sync orchestrator (Drive Sync v1
                                 pre-Pattern-A days). Updates drive_last_run_at.
   traversal.ts                  gatherFilesAuto, traverseFolder. Used by
@@ -495,7 +614,7 @@ src/config.ts                   Env-driven config. Includes
 src/main.ts                     Job entry point. Modes:
                                 'poll' | 'run-full-sync' | 'continue' |
                                 'cron' | 'notify' | 'sweep-expired' |
-                                'backfill-pending' |
+                                'backfill-pending' | 'scheduler' |
                                 'merge-campaign-dupes' | 'clear-account' |
                                 'extract-ideas' | 'derive-pieces'.
                                 Dispatch in main().
@@ -556,28 +675,28 @@ GUB itself has no drive-sync runtime code; it's the schema owner.
 Environment variables consumed at runtime by gub-drive-sync. Defined in
 `src/config.ts` with Zod validation.
 
-| Var | Default | Purpose |
-|---|---|---|
-| `DATABASE_URL` | — | Postgres connection. `connection_limit=10` appended in prisma.ts. |
-| `GUB_BOT_OAUTH_CLIENT_ID` / `_SECRET` | — | Bot user OAuth client (web) for Drive API. |
-| `GEMINI_API_KEY` | — | Gemini API key. |
-| `GEMINI_MAX_INPUT_CHARS` | 40000 | Per-file LLM input truncation cap. |
-| `DRIVE_MAX_FILE_SIZE_BYTES` | 314572800 (300MB) | Binary download cap. Google-native bypasses. |
-| `DOWNLOAD_INFLIGHT_BYTES` | 629145600 (600MiB) | Most bytes of binary downloads (fetch + parse) in flight at once; sized from file metadata. |
-| `DOWNLOAD_HEAVY_BYTES` | 52428800 (50MiB) | A file at or above this size, or of unknown size, runs alone. Must not exceed `DOWNLOAD_INFLIGHT_BYTES` (boot fails otherwise). |
-| `NATIVE_MAX_CHARS` | 2000000 | Google-native Docs/Sheets/Slides have no byte size to check, so their walked text is capped instead: over it the file is skipped (`too_many_chars`), not truncated. |
-| `SYNTH_CONCURRENCY` | 8 | Per-entity worker pool size for distill+synth. |
-| `GCP_PROJECT_ID` / `GCP_REGION` / `DRIVE_SYNC_JOB_NAME` | — | Required for `scheduleContinuation` to fire fresh Job executions. |
+| Var                                                     | Default            | Purpose                                                                                                                                                             |
+| ------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                                          | —                  | Postgres connection. `connection_limit=10` appended in prisma.ts.                                                                                                   |
+| `GUB_BOT_OAUTH_CLIENT_ID` / `_SECRET`                   | —                  | Bot user OAuth client (web) for Drive API.                                                                                                                          |
+| `GEMINI_API_KEY`                                        | —                  | Gemini API key.                                                                                                                                                     |
+| `GEMINI_MAX_INPUT_CHARS`                                | 40000              | Per-file LLM input truncation cap.                                                                                                                                  |
+| `DRIVE_MAX_FILE_SIZE_BYTES`                             | 314572800 (300MB)  | Binary download cap. Google-native bypasses.                                                                                                                        |
+| `DOWNLOAD_INFLIGHT_BYTES`                               | 629145600 (600MiB) | Most bytes of binary downloads (fetch + parse) in flight at once; sized from file metadata.                                                                         |
+| `DOWNLOAD_HEAVY_BYTES`                                  | 52428800 (50MiB)   | A file at or above this size, or of unknown size, runs alone. Must not exceed `DOWNLOAD_INFLIGHT_BYTES` (boot fails otherwise).                                     |
+| `NATIVE_MAX_CHARS`                                      | 2000000            | Google-native Docs/Sheets/Slides have no byte size to check, so their walked text is capped instead: over it the file is skipped (`too_many_chars`), not truncated. |
+| `SYNTH_CONCURRENCY`                                     | 8                  | Per-entity worker pool size for distill+synth.                                                                                                                      |
+| `GCP_PROJECT_ID` / `GCP_REGION` / `DRIVE_SYNC_JOB_NAME` | —                  | Required for the v1 runner's `scheduleContinuation` (runner.ts).                                                                                                    |
 
 Cloud Run Job resource limits (terraform / cloudbuild yaml):
 
-| Setting | Value | Why |
-|---|---|---|
-| `--memory` | 2Gi | OOM'd at 1Gi on the largest account's day-buckets. The `[mem]` heap watcher logs every 30s for diagnostics. |
-| `--cpu` | 1 | I/O-bound (Drive + Gemini). 1 CPU is enough. |
-| `--task-timeout` | 86400s (24h) | Conservative cap; individual chunks aim for ~5-45 min. |
-| `--parallelism` | 1 | One execution per Job at a time. Continuation chains chunks; in-execution synth is parallel via worker pool. |
-| `--max-retries` | 0 | Engine + queue handle retries via the `attempts` column. Job-level retry would double up. |
+| Setting          | Value        | Why                                                                                                         |
+| ---------------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
+| `--memory`       | 2Gi          | OOM'd at 1Gi on the largest account's day-buckets. The `[mem]` heap watcher logs every 30s for diagnostics. |
+| `--cpu`          | 1            | I/O-bound (Drive + Gemini). 1 CPU is enough.                                                                |
+| `--task-timeout` | 86400s (24h) | Conservative cap; individual chunks aim for ~5-45 min.                                                      |
+| `--parallelism`  | 1            | One execution per Job at a time. The scheduler runs many scopes in it; only one scheduler runs at a time.   |
+| `--max-retries`  | 0            | Engine + queue handle retries via the `attempts` column. Job-level retry would double up.                   |
 
 ---
 
@@ -585,18 +704,20 @@ Cloud Run Job resource limits (terraform / cloudbuild yaml):
 
 Three editable presets in the `prompt_presets` table:
 
-| key | Used by | What it does |
-|---|---|---|
-| `drive.file_extraction.v1` | Per-file LLM (`interpretFile`) | Extracts account + campaign observations from one file's content |
-| `drive.distillation.v1` | Per-entity distill | Observation bucket → field_changes + notes |
-| (inline in `status-synthesis.ts`) | Per-entity synth | Quad-output: general + sensitive × context + transient |
+| key                               | Used by                        | What it does                                                     |
+| --------------------------------- | ------------------------------ | ---------------------------------------------------------------- |
+| `drive.file_extraction.v1`        | Per-file LLM (`interpretFile`) | Extracts account + campaign observations from one file's content |
+| `drive.distillation.v1`           | Per-entity distill             | Observation bucket → field_changes + notes                       |
+| (inline in `status-synthesis.ts`) | Per-entity synth               | Quad-output: general + sensitive × context + transient           |
 
 Editing prompts:
+
 - File-extraction + distillation: managed via the `prompt_presets` table.
   gub-admin's Prompts page renders + edits these.
 - Synthesis: hardcoded in `status-synthesis.ts`. Code change required.
 
 Schema constants used by prompts:
+
 - `ACCOUNT_WRITABLE_FIELDS`, `CAMPAIGN_WRITABLE_FIELDS` from
   `src/drive/schema.ts` — what fields a `field_change` is allowed to
   target.

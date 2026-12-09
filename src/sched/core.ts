@@ -106,6 +106,11 @@ export class Scheduler {
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
+  /** Scopes the scheduler still holds (finished ones are dropped). */
+  get scopeCount(): number {
+    return this.scopes.length;
+  }
+
   /** Queue a scope; callable while running. */
   addScope(s: ScopeSource): void {
     this.scopes.push({
@@ -304,6 +309,7 @@ export class Scheduler {
         (day) => {
           if (!day) {
             s.state = 'done';
+            this.forget(s);
             return;
           }
           s.day = day;
@@ -312,9 +318,10 @@ export class Scheduler {
           this.emit((ob) => ob.dayOpened(day, this.now()));
           this.afterReads(s); // a day with no files goes straight to its merge
         },
-        () => {
-          // No day to hand to onDayFailed: the scope can't go on.
-          this.stopScope(s);
+        (err: unknown) => {
+          // No day to hand to onDayFailed: the source may still retry the open.
+          if (s.source.onOpenFailed) this.failOpen(s, err);
+          else this.stopScope(s);
         },
       )
       .finally(() => {
@@ -324,12 +331,20 @@ export class Scheduler {
   }
 
   private failDay(s: ScopeRun, err: unknown): void {
-    const day = s.day!;
-    s.state = 'failing';
     this.daysFailed++;
+    this.decideRetry(s, () => s.source.onDayFailed(s.day!, err));
+  }
+
+  /** The open failed: the source decides, as for a failed day (not counted as one). */
+  private failOpen(s: ScopeRun, err: unknown): void {
+    this.decideRetry(s, () => s.source.onOpenFailed!(err));
+  }
+
+  private decideRetry(s: ScopeRun, decide: () => Promise<{ retryAfterMs: number } | 'stop'>): void {
+    s.state = 'failing';
     this.tasks++;
-    void s.source
-      .onDayFailed(day, err)
+    void Promise.resolve()
+      .then(decide)
       .catch(() => 'stop' as const)
       .then((verdict) => {
         if (verdict === 'stop') return this.stopScope(s);
@@ -349,6 +364,18 @@ export class Scheduler {
   private stopScope(s: ScopeRun): void {
     s.state = 'stopped';
     this.scopesStopped.push(s.source.scope);
+    this.forget(s);
+  }
+
+  /**
+   * A finished scope (done or stopped) leaves the list with its last day, so
+   * a long run's memory doesn't grow with every scope it has seen.
+   */
+  private forget(s: ScopeRun): void {
+    s.day = null;
+    s.pending = [];
+    const i = this.scopes.indexOf(s);
+    if (i >= 0) this.scopes.splice(i, 1);
   }
 
   /** Resolve `run()` and `stop()` once there is nothing left to do. */

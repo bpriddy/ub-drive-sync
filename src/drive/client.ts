@@ -36,6 +36,7 @@ import { contentMarkers } from './file-markers';
 import { StartRatePacer } from './pacing';
 import { currentPriority } from '../sched/context';
 import type { LimitsObserver } from '../sched/types';
+import { limits, limitsObserver, type Aimd } from '../limits';
 
 // Re-exported: the classifier lives in the config-free ./retry so the scan
 // core can classify a failure without the client's auth imports.
@@ -84,6 +85,7 @@ export class DriveRateLimiter {
   private pending = 0;
   /** FIFO of callers waiting for an in-flight slot. */
   private readonly slotWaiters: Array<() => void> = [];
+  private readonly endListeners = new Set<() => void>();
 
   constructor(private readonly o: DriveLimiterOptions) {
     this.pacer = new StartRatePacer(o.callsPerSec);
@@ -98,6 +100,29 @@ export class DriveRateLimiter {
   /** Callers waiting for an in-flight slot or for their start slot. */
   get waiting(): number {
     return this.pending;
+  }
+
+  /** The in-flight cap now. */
+  get maxCallsInFlight(): number {
+    return this.maxInFlight;
+  }
+
+  /** How long a call starting now would wait for its start slot (0: at once). Reserves nothing. */
+  delayUntilNextMs(): number {
+    return this.pacer.delayUntilNextMs();
+  }
+
+  /** Call `fn` when a call's start slot comes up, in that caller's async context. */
+  onCallStart(fn: () => void): () => void {
+    return this.pacer.onStart(fn);
+  }
+
+  /** Call `fn` when a call ends and frees its in-flight slot. */
+  onCallEnd(fn: () => void): () => void {
+    this.endListeners.add(fn);
+    return () => {
+      this.endListeners.delete(fn);
+    };
   }
 
   /**
@@ -155,6 +180,7 @@ export class DriveRateLimiter {
     this.active--;
     this.o.observer?.released('drive', 1);
     this.wakeWaiters();
+    for (const fn of this.endListeners) fn();
   }
 
   /** Hand free in-flight slots to waiters, in arrival order. */
@@ -175,16 +201,36 @@ let driveLimiter: DriveRateLimiter | null = null;
 /**
  * The single shared rate limiter for ALL Drive API calls in this process.
  *
- * 4 call starts/sec (250 ms apart) and at most 4 in flight: today's safety,
- * conservative against the 12,000/min per-user quota until the D54 trial
- * tunes it through config. If it still hits the limit, the retry-with-
- * backoff inside .run() absorbs it.
+ * DRIVE_CALLS_PER_SEC starts/sec and DRIVE_INFLIGHT_INITIAL in flight
+ * (defaults 4 and 4: today's safety, conservative against the 12,000/min
+ * per-user quota until the D54 trial tunes them). If it still hits the
+ * limit, the retry-with-backoff inside .run() absorbs it.
+ *
+ * Every success and rate limit feeds limits().driveAimd. Only the scheduler
+ * subscribes the limiter's cap to it (run-scheduler.ts), so the one-day path
+ * keeps its fixed cap.
  *
  * Built on first use, so a test that mocks ./pacing can still load this module.
+ * The limits module is loaded on first use too: it reads config.
  */
 export function driveLimiterInstance(): DriveRateLimiter {
-  driveLimiter ??= new DriveRateLimiter({ callsPerSec: 4, maxInFlight: 4 });
+  driveLimiter ??= new DriveRateLimiter({
+    callsPerSec: config.DRIVE_CALLS_PER_SEC ?? 4,
+    maxInFlight: config.DRIVE_INFLIGHT_INITIAL ?? 4,
+    onSuccess: () => driveAimd()?.onSuccess(),
+    onRateLimited: () => driveAimd()?.onRateLimited(),
+    observer: limitsObserver(),
+  });
   return driveLimiter;
+}
+
+/** The shared Drive AIMD, or null where the limits can't load (a unit suite's partial config). */
+function driveAimd(): Aimd | null {
+  try {
+    return limits().driveAimd;
+  } catch {
+    return null;
+  }
 }
 
 /**

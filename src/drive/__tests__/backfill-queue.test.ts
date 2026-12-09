@@ -54,7 +54,16 @@ vi.mock('../../prisma', () => {
   return {
     prisma: {
       driveSyncRun: {
-        updateMany: vi.fn(async () => ({ count: 0 })),
+        // The stale reclaim's look-up finds nothing; the retry's flip back to
+        // pending (a guarded updateMany, one row per id) applies to the row.
+        findMany: vi.fn(async () => []),
+        updateMany: vi.fn(
+          async ({ where, data }: { where: { id?: string }; data: Record<string, unknown> }) => {
+            if (typeof where.id !== 'string') return { count: 0 };
+            await update({ where: { id: where.id }, data });
+            return { count: 1 };
+          },
+        ),
         update,
         count: async ({ where }: { where: { id: { in: string[] }; status: string } }) =>
           db.rows.filter((r) => where.id.in.includes(r.id) && r.status === where.status).length,
@@ -212,7 +221,7 @@ describe("processBackfillQueue — the execution's exit code", () => {
     m.runForward.mockRejectedValue(new Error('still down'));
     const summary = await drain();
     expect(summary).toMatchObject({ failed: 1, requeuedAtExit: 0 });
-    expect(exitCodeFor('backfill-pending', { ...summary })).toBe(1);
+    expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(1);
     expect(exitCodeFor('forward-all', { drain: summary })).toBe(1);
   });
 
@@ -221,7 +230,7 @@ describe("processBackfillQueue — the execution's exit code", () => {
     m.runForward.mockRejectedValueOnce(new Error('transient boom')).mockResolvedValue(RESULT);
     const summary = await drain();
     expect(summary).toMatchObject({ recovered: 1, failed: 0, requeuedAtExit: 0 });
-    expect(exitCodeFor('backfill-pending', { ...summary })).toBe(0);
+    expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(0);
     expect(row.errorMessage).toBeNull();
     expect(row.logSummary).toContain('[recovered on attempt 2/3; previous error: transient boom]');
   });
@@ -235,7 +244,7 @@ describe("processBackfillQueue — the execution's exit code", () => {
     expect(summary).toMatchObject({ processed: 1, retriedLater: 1, requeuedAtExit: 1, failed: 0 });
     expect(row.status).toBe('pending');
     expect(row.errorMessage).toBe('down again');
-    expect(exitCodeFor('backfill-pending', { ...summary })).toBe(1);
+    expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(1);
   });
 
   it('does not count a row that a concurrent execution finished meanwhile', async () => {
@@ -252,6 +261,18 @@ describe("processBackfillQueue — the execution's exit code", () => {
     const summary = await drain();
     expect(m.runForward).toHaveBeenCalledTimes(1);
     expect(summary).toMatchObject({ retriedLater: 1, requeuedAtExit: 0 });
-    expect(exitCodeFor('backfill-pending', { ...summary })).toBe(0);
+    expect(exitCodeFor('backfill-pending', { drain: summary })).toBe(0);
+  });
+});
+
+describe('processBackfillQueue — a stop', () => {
+  it('claims nothing once stopping', async () => {
+    addRow();
+    const summary = await processBackfillQueue({
+      sleep: async () => undefined,
+      shouldStop: () => true,
+    });
+    expect(summary.processed).toBe(0);
+    expect(m.runForward).not.toHaveBeenCalled();
   });
 });

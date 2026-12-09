@@ -17,6 +17,14 @@ const timeoutMs = (fallback: string) =>
 const count = (fallback: string) =>
   z.string().default(fallback).transform(Number).pipe(z.number().int().safe().min(1));
 
+/** A positive integer setting with no default (undefined when unset). */
+const optionalCount = () =>
+  z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined ? undefined : Number(v)))
+    .pipe(z.number().int().safe().min(1).optional());
+
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal']).default('info'),
@@ -241,6 +249,34 @@ const EnvSchema = z.object({
   PERSIST_TX_MAX_WAIT_MS: count('30000'),
   /** Scopes with a day open at once. */
   MAX_OPEN_SCOPES: count('16'),
+  /**
+   * Google-native reads (Docs, Slides, Sheets) in flight in the scheduler.
+   * Their API responses are held whole in memory and the download byte
+   * budget doesn't see them, so they get their own count.
+   */
+  NATIVE_READS_MAX: count('16'),
+
+  // ── Scheduler mode (D54; main.ts `scheduler`) ───────────────────────────
+  // Cloud Run passes only the mode, so the trial's controls are env vars.
+  /** Comma-separated account_drive or account ids: only their scopes are claimed. Unset: all. */
+  SCHED_SCOPE_FILTER: z
+    .string()
+    .optional()
+    .transform((v) =>
+      v === undefined
+        ? undefined
+        : v
+            .split(',')
+            .map((x) => x.trim())
+            .filter((x) => x.length > 0),
+    ),
+  /** Stop a scope (its request back to pending) after this many merged days. */
+  SCHED_MAX_DAYS: optionalCount(),
+  /** Stop a scope after this many merged days of at least SCHED_FULL_DAY_MIN_FILES files. */
+  SCHED_STOP_AFTER_FULL_DAYS: optionalCount(),
+  SCHED_FULL_DAY_MIN_FILES: count('100'),
+  /** Exit after this long with nothing claimed and nothing running. */
+  SCHED_IDLE_EXIT_MS: timeoutMs('60000'),
 
   // ── Notify URLs ──────────────────────────────────────────────────────────
   GUB_ADMIN_BASE_URL: z.string().url().default('http://localhost:5173'),

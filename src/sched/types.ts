@@ -78,6 +78,11 @@ export interface ScopeSource {
   openNextDay(): Promise<DayHandle | null>;
   /** A day failed: retry the scope after a delay, or stop it. Other scopes carry on. */
   onDayFailed(day: DayHandle, err: unknown): Promise<{ retryAfterMs: number } | 'stop'>;
+  /**
+   * openNextDay rejected: retry the open after a delay, or stop. Without it
+   * the scope stops at once.
+   */
+  onOpenFailed?(err: unknown): Promise<{ retryAfterMs: number } | 'stop'>;
 }
 
 /** Called once per started task; releases what it holds. */
