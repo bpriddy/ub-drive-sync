@@ -156,8 +156,10 @@ jobs:
             --parallelism=1
             --max-retries=0
             --task-timeout=86400s
-            --memory=2Gi
-            --cpu=1
+            # D54 (#115): one long-lived scheduler runs many days at once;
+            # billed only while an execution runs.
+            --memory=8Gi
+            --cpu=4
             "--service-account=$RUNTIME_SA"
             "--set-cloudsql-instances=$CLOUDSQL"
             "--set-env-vars=NODE_ENV=production,GCP_PROJECT_ID=$PROJECT_ID,GCP_REGION=$REGION,DRIVE_SYNC_JOB_NAME=$JOB,DRIVE_ROOT_FOLDER_ID=$DRIVE_ROOT_FOLDER_ID,DRIVE_DELAY_BETWEEN_ACCOUNTS_MS=5000,DRIVE_DELAY_BETWEEN_CAMPAIGNS_MS=2000,DRIVE_MAX_FILE_SIZE_BYTES=314572800,DRIVE_PROPOSAL_TTL_DAYS=14,GEMINI_MAX_INPUT_CHARS=40000,MAIL_DRIVER=console,MAIL_FROM_NAME=GUB,MAILGUN_REGION=us,GUB_ADMIN_BASE_URL=$GUB_ADMIN_BASE_URL,GUB_REVIEW_BASE_URL=$GUB_REVIEW_BASE_URL,SNAPSHOT_WRITE_FAILURE_LIMIT=0,SKIP_UNCHANGED_CONTENT=on"

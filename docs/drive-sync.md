@@ -624,8 +624,8 @@ prisma/schema.prisma            Mirrored schema (drive_sync_runs +
                                 accounts/campaigns fields).
 
 .github/workflows/deploy.yml    Deploys the dev Cloud Run Job. Its FLAGS
-                                are the runtime config: --memory=2Gi
-                                --cpu=1. Heartbeat watcher in engine
+                                are the runtime config: --memory=8Gi
+                                --cpu=4. Heartbeat watcher in engine
                                 relies on this headroom.
 
 docs/
@@ -690,13 +690,13 @@ Environment variables consumed at runtime by gub-drive-sync. Defined in
 
 Cloud Run Job resource limits (terraform / cloudbuild yaml):
 
-| Setting          | Value        | Why                                                                                                         |
-| ---------------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
-| `--memory`       | 2Gi          | OOM'd at 1Gi on the largest account's day-buckets. The `[mem]` heap watcher logs every 30s for diagnostics. |
-| `--cpu`          | 1            | I/O-bound (Drive + Gemini). 1 CPU is enough.                                                                |
-| `--task-timeout` | 86400s (24h) | Conservative cap; individual chunks aim for ~5-45 min.                                                      |
-| `--parallelism`  | 1            | One execution per Job at a time. The scheduler runs many scopes in it; only one scheduler runs at a time.   |
-| `--max-retries`  | 0            | Engine + queue handle retries via the `attempts` column. Job-level retry would double up.                   |
+| Setting          | Value        | Why                                                                                                                |
+| ---------------- | ------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `--memory`       | 8Gi          | One scheduler process holds many open days at once (D54). The `[mem]` heap watcher logs every 30s for diagnostics. |
+| `--cpu`          | 4            | Parsing (PDF, DOCX) runs in parallel across days; `CPU_PARSE_SLOTS` defaults to the CPU count.                     |
+| `--task-timeout` | 86400s (24h) | Conservative cap; individual chunks aim for ~5-45 min.                                                             |
+| `--parallelism`  | 1            | One execution per Job at a time. The scheduler runs many scopes in it; only one scheduler runs at a time.          |
+| `--max-retries`  | 0            | Engine + queue handle retries via the `attempts` column. Job-level retry would double up.                          |
 
 ---
 
