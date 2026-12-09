@@ -183,6 +183,7 @@ function deps(claims: ClaimedRequest[][], over: Partial<RunSchedulerDeps> = {}) 
     limits,
     emit: (line) => lines.push(line),
     lock: async () => ({ release: async () => undefined }),
+    lockHolder: async () => 'all',
     ...over,
   };
   return { d, lines };
@@ -372,5 +373,47 @@ describe('runScheduler', () => {
     expect(second.d.claim).not.toHaveBeenCalled();
     expect(await running).toMatchObject({ skipped: false, daysMerged: 1 });
     expect(held).toBe(false);
+  });
+
+  it('a full scheduler waits while a filtered trial holds the lock, then runs', async () => {
+    w.queues.set('acc-b', [{ date: '2024-01-01', files: 1 }]);
+    let trialHolds = 3; // the trial still holds the lock for three tries
+    const kinds: string[] = [];
+    const lock = vi.fn(async (kind: string) => {
+      kinds.push(kind);
+      if (trialHolds-- > 0) return null;
+      return { release: async () => undefined };
+    });
+    const waits: number[] = [];
+    const full = deps([[req('req-b', 'acc-b', 5)]], {
+      lock,
+      lockHolder: async () => 'filtered',
+      sleep: (ms) => {
+        waits.push(ms);
+        return new Promise((r) => setTimeout(r, Math.min(ms, 2)));
+      },
+    });
+    const res = await runScheduler({
+      idleExitMs: 30,
+      claimEveryMs: 2,
+      lockWaitEveryMs: 7,
+      deps: full.d,
+    });
+    expect(res).toMatchObject({ skipped: false, daysMerged: 1 });
+    expect(kinds).toEqual(['all', 'all', 'all', 'all']);
+    expect(waits.filter((ms) => ms === 7)).toHaveLength(3);
+  });
+
+  it('a filtered trial skips when any scheduler holds the lock, without asking which', async () => {
+    const lockHolder = vi.fn(async () => 'filtered' as const);
+    const trial = deps([[req('req-b', 'acc-b', 5)]], {
+      lock: async (kind) => (kind === 'filtered' ? null : { release: async () => undefined }),
+      lockHolder,
+      resolveFilter: vi.fn(async () => ({ accountIds: [], scopes: [] })),
+    });
+    const res = await runScheduler({ idleExitMs: 30, scopeFilter: ['acc-b'], deps: trial.d });
+    expect(res).toMatchObject({ skipped: true });
+    expect(lockHolder).not.toHaveBeenCalled();
+    expect(trial.d.claim).not.toHaveBeenCalled();
   });
 });

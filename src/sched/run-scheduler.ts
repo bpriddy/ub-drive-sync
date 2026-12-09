@@ -54,7 +54,12 @@ import { Scheduler, type RunResult } from './core';
 import { SchedMetrics } from './metrics';
 import { ReservingProbe, type GatePacer } from './probe';
 import type { ResourceName, ScopeSource } from './types';
-import { tryAcquireSchedulerLock, type SchedulerLock } from './instance-lock';
+import {
+  schedulerLockHolder,
+  tryAcquireSchedulerLock,
+  type SchedulerKind,
+  type SchedulerLock,
+} from './instance-lock';
 
 /** The modes the scheduler claims. */
 export const SCHEDULED_MODES = ['bootstrap', 'forward'] as const;
@@ -95,7 +100,9 @@ export interface RunSchedulerDeps {
   /** Where the metrics and the `[sched.run]` line go (the scan log). */
   emit: (line: string) => void;
   /** The single-instance guard (instance-lock.ts): null when another scheduler runs. */
-  lock: () => Promise<SchedulerLock | null>;
+  lock: (kind: SchedulerKind) => Promise<SchedulerLock | null>;
+  /** Which kind of scheduler holds the lock, null when none. */
+  lockHolder: () => Promise<SchedulerKind | null>;
 }
 
 const DEFAULT_DEPS: RunSchedulerDeps = {
@@ -117,7 +124,8 @@ const DEFAULT_DEPS: RunSchedulerDeps = {
   now: Date.now,
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   emit: (line) => log(line),
-  lock: () => tryAcquireSchedulerLock(),
+  lock: (kind) => tryAcquireSchedulerLock(kind),
+  lockHolder: () => schedulerLockHolder(),
 };
 
 export interface RunSchedulerOptions {
@@ -140,6 +148,8 @@ export interface RunSchedulerOptions {
   stopGraceMs?: number;
   /** Stop: no new work, idle scopes handed back (main.ts aborts it on SIGTERM). */
   signal?: AbortSignal;
+  /** How often a full scheduler retries the lock while a filtered trial holds it. */
+  lockWaitEveryMs?: number;
   /** Passed to each ScopeSource (retry backoff, attempts). */
   source?: Pick<BackfillScopeSourceOptions, 'maxDayAttempts' | 'retryBaseMs' | 'deps'>;
   deps?: Partial<RunSchedulerDeps>;
@@ -183,12 +193,40 @@ const DEFAULT_LISTING_CONCURRENCY = 2;
 const DEFAULT_STOP_GRACE_MS = 8_000;
 /** The stale-row reclaim also runs while the process lives (rows of a dead other execution). */
 const RECLAIM_EVERY_MS = 5 * 60_000;
+const DEFAULT_LOCK_WAIT_EVERY_MS = 30_000;
+
+/**
+ * Take the lock. When a filtered trial holds it, a full scheduler waits for
+ * the trial to end: the trial never claims the other scopes. Any other
+ * holder (or a filtered scheduler finding it held) means skip.
+ */
+async function acquireInstance(
+  o: RunSchedulerOptions,
+  d: RunSchedulerDeps,
+): Promise<SchedulerLock | null> {
+  const kind: SchedulerKind = o.scopeFilter?.length ? 'filtered' : 'all';
+  let waiting = false;
+  for (;;) {
+    const instance = await d.lock(kind);
+    if (instance) return instance;
+    if (kind === 'filtered' || o.signal?.aborted) return null;
+    const holder = await d.lockHolder();
+    // Released between the two checks: try again straight away.
+    if (holder === null) continue;
+    if (holder === 'all') return null;
+    if (!waiting) {
+      log('[sched] a filtered trial scheduler holds the lock; waiting for it to finish');
+      waiting = true;
+    }
+    await d.sleep(o.lockWaitEveryMs ?? DEFAULT_LOCK_WAIT_EVERY_MS);
+  }
+}
 
 export async function runScheduler(o: RunSchedulerOptions): Promise<SchedulerRunSummary> {
   const d: RunSchedulerDeps = { ...DEFAULT_DEPS, ...o.deps };
   const startedAt = d.now();
   // One scheduler at a time (instance-lock.ts), held for the whole run.
-  const instance = await d.lock();
+  const instance = await acquireInstance(o, d);
   if (!instance) {
     log('[sched] another scheduler is running; its idle claim picks up new requests');
     return {
