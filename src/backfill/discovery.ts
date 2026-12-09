@@ -2,10 +2,13 @@
 // former scripts/backfill.ts monolith — behavior-preserving reorganization.
 import {
   isListingUnavailableError,
+  LIST_PAGE_SIZE,
   listingFailureCause,
   listSharedDriveFiles,
   probeFolder,
 } from '../drive/client';
+import { listSharedDriveFilePages, listSubtreeFilePages } from '../drive/listing-pages';
+import type { ParentMapStats } from '../drive/folder-tree';
 import { listSubtreeFiles } from '../drive/subtree';
 import { traverseFolder } from '../drive/traversal';
 import { log } from '../scan/output';
@@ -94,6 +97,102 @@ export async function gatherFilesRecursive(
   if (depthCapHits > 0)
     log(`  ⚠ ${depthCapHits} subfolder(s) past depth cap — files beneath NOT listed`);
   return sortByCreatedTime(files, newestFirst);
+}
+
+// ── Phase 1, page by page (D54, ub-drive-sync#115 item H) ──────────────────
+//
+// The same listing as gatherFilesAuto, yielded a page at a time for the
+// backfill queue's page writer (queue-listing.ts), so the whole drive is never
+// held at once. Two differences, neither of which changes a file's day:
+//   - Always oldest first (createdTime asc): the queue dates every file, so
+//     the listing's direction does not matter to it.
+//   - No final sort. The flat listings already come in createdTime order
+//     (the sort only settled ties); the walk's pages come depth-first, so
+//     files of one day can be queued in a different order than
+//     gatherFilesAuto's.
+
+/** Files per page from the recursive walk, which has no pages of its own. */
+const WALK_PAGE_FILES = LIST_PAGE_SIZE;
+
+/**
+ * gatherFilesAuto, one page at a time: a shared-drive root is listed flat; a
+ * folder inside a shared drive gets the drive's folder map first, then the
+ * drive's file pages cut to its subtree; a My Drive folder, or a refused
+ * drive listing, is walked. A refusal after the first page has been yielded
+ * is rethrown, not walked: the caller has already used those pages.
+ */
+export async function* gatherFilePagesAuto(
+  folderId: string,
+  label: string,
+): AsyncGenerator<TraversedFile[]> {
+  const probe = await probeFolder(folderId);
+  if (probe.isSharedDriveRoot && probe.driveId) {
+    log(`  Folder type: shared drive root (driveId=${probe.driveId})`);
+    log('  Using FLAT list, page by page (orderBy=createdTime asc)…');
+    yield* listSharedDriveFilePages(probe.driveId, { orderBy: 'createdTime asc' });
+    return;
+  }
+  log(`  Folder type: folder inside drive (driveId=${probe.driveId ?? 'My Drive'})`);
+  if (probe.driveId) {
+    log('  Using FLAT list of the drive, cut to this folder, page by page…');
+    let yielded = false;
+    let stats: ParentMapStats | null = null;
+    try {
+      for await (const page of listSubtreeFilePages(folderId, label, probe.driveId, {
+        onStats: (s) => {
+          stats = s;
+        },
+      })) {
+        yielded = true;
+        yield page;
+      }
+      const s = stats as ParentMapStats | null;
+      if (s) {
+        log(
+          `  Parent map (files): in_scope=${s.in_scope} out_of_scope=${s.out_of_scope} orphans=${s.orphans} multi_parent=${s.multi_parent} depth_cap=${s.depth_cap}`,
+        );
+        if (s.depth_cap > 0)
+          log(`  ⚠ ${s.depth_cap} subfolder(s) past depth cap — files beneath NOT listed`);
+      }
+      return;
+    } catch (err) {
+      if (yielded || !isListingUnavailableError(err)) throw err;
+      log(
+        `  ⚠ flat listing unavailable (${listingFailureCause(err)}) — falling back to the recursive walk`,
+      );
+    }
+  }
+  log('  Using RECURSIVE walk, page by page…');
+  yield* gatherFilePagesRecursive(folderId, label);
+}
+
+/** gatherFilesRecursive's walk, in pages of WALK_PAGE_FILES, in walk order. */
+async function* gatherFilePagesRecursive(
+  folderId: string,
+  label: string,
+): AsyncGenerator<TraversedFile[]> {
+  let page: TraversedFile[] = [];
+  let subfolderErrors = 0;
+  let depthCapHits = 0;
+  for await (const f of traverseFolder(folderId, label, {
+    onFolderError: () => {
+      subfolderErrors++;
+    },
+    onDepthCap: () => {
+      depthCapHits++;
+    },
+  })) {
+    if (f.isFolder) continue;
+    page.push(f);
+    if (page.length >= WALK_PAGE_FILES) {
+      yield page;
+      page = [];
+    }
+  }
+  if (page.length > 0) yield page;
+  if (subfolderErrors > 0) log(`  ⚠ ${subfolderErrors} subfolder(s) unreadable (skipped)`);
+  if (depthCapHits > 0)
+    log(`  ⚠ ${depthCapHits} subfolder(s) past depth cap — files beneath NOT listed`);
 }
 
 /** In place, by createdTime (missing = epoch); stable, so ties keep listing order. */
