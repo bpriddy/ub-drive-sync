@@ -99,9 +99,6 @@ vi.mock('../../ai', async (importActual) => ({
   ...(await importActual<typeof import('../../ai')>()),
   runPreset: m.runPreset,
 }));
-vi.mock('../../drive/asset-folder', () => ({
-  interpretAssetFolder: vi.fn(async () => ({ observations: [], driver: 'mock' })),
-}));
 vi.mock('../../drive/notify', () => ({ notifyReviewers: vi.fn(async () => ({})) }));
 
 import { config } from '../../config';

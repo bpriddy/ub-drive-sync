@@ -12,8 +12,6 @@ import {
   writeSnapshot,
 } from '../drive/snapshot';
 import { logger } from '../logger';
-import { interpretAssetFolder } from '../drive/asset-folder';
-import { isFontFile } from '../drive/font-file';
 import {
   interpretFile,
   type AccountObservation,
@@ -169,24 +167,12 @@ export interface DayBatch {
    */
   readFile(i: number): Promise<void>;
   /**
-   * After every readFile has settled: wait for the accept chain, then the
-   * asset pass and stage 3. Rejects when called earlier, twice, or after a
+   * After every readFile has settled: wait for the accept chain, then
+   * stage 3. Rejects when called earlier, twice, or after a
    * read failed (its outcome never reached the chain).
    */
   merge(): Promise<BatchOutcome>;
 }
-
-/** Account-zone attribution: where a font-only folder's observations go. */
-const ACCOUNT_ATTRIBUTION: EntityAttribution = {
-  ownerType: 'account',
-  campaignFolderId: null,
-  campaignName: null,
-  matchedCampaignId: null,
-  campaignStatus: null,
-  pieceId: null,
-  pieceName: null,
-  pieceFolderId: null,
-};
 
 export async function processBatch(
   batch: TraversedFile[],
@@ -378,35 +364,11 @@ export async function openDayBatch(
   /** Tagged campaign obs whose name fuzzy-matched (Levenshtein) to a known campaign — logged for visibility. */
   let fuzzyMatchedObs = 0;
 
-  // Binaries-only folders: when EVERY file in a folder skips extraction on
-  // mime (fonts, images, video), the per-file prompt never sees the folder
-  // — but path + file names are still evidence ("Fonts/Brand-Bold.ttf"
-  // establishes the typeface). Collect unsupported-mime skips per parent
-  // folder during the loop; folders that also produced readable text are
-  // excluded afterwards (their extractable files already carry the
-  // location context).
-  const parentPathOf = (f: { path: string }): string => {
-    const i = f.path.lastIndexOf(' / ');
-    return i > 0 ? f.path.slice(0, i) : f.path;
-  };
-  const binaryOnlyFolders = new Map<
-    string,
-    {
-      folderPath: string;
-      fileNames: string[];
-      firstFileId: string;
-      attribution: EntityAttribution;
-      /** Every skipped file is a font — the folder is the brand's type. */
-      allFonts: boolean;
-    }
-  >();
-  const foldersWithText = new Set<string>();
-
   /**
    * Route a synthetic (non-LLM-tagged) observation by folder attribution:
    * campaign zone → that campaign's bucket (legacy bucket on campaign
-   * scans), account zone → the account bucket. Used by the asset-folder
-   * pass and restricted-file sightings — deterministic routing, no tags.
+   * scans), account zone → the account bucket. Used by restricted-file
+   * sightings — deterministic routing, no tags.
    * `origin` marks the observation as synthetic, so stage 3 never creates a
    * NEW campaign from it alone.
    */
@@ -640,9 +602,6 @@ export async function openDayBatch(
 
     if (o.kind === 'skip' && o.unchanged) {
       filesUnchanged++;
-      // The file has text (it was interpreted before): its folder is not a
-      // binaries-only folder for the asset-folder pass.
-      foldersWithText.add(file.parents?.[0] ?? parentPathOf(file));
       if (o.unchanged === 'before_download') filesUnchangedBeforeDownload++;
       log(
         `    ⏭ ${file.name}  unchanged since its last interpret — model calls skipped${o.unchanged === 'before_download' ? ' (no download)' : ''}`,
@@ -672,22 +631,6 @@ export async function openDayBatch(
       log(`    ⊘ ${file.name}  [${file.mimeType}]  skip: ${o.skipReason}${detail}`);
       filesSkipped++;
       if (o.skipReason === TRASHED_SKIP_REASON) filesTrashed++;
-      if (o.skipReason === 'unsupported_mime') {
-        const folderKey = file.parents?.[0] ?? parentPathOf(file);
-        const rec = binaryOnlyFolders.get(folderKey);
-        if (rec) {
-          rec.fileNames.push(file.name);
-          rec.allFonts &&= isFontFile(file);
-        } else {
-          binaryOnlyFolders.set(folderKey, {
-            folderPath: parentPathOf(file),
-            fileNames: [file.name],
-            firstFileId: file.id,
-            attribution,
-            allFonts: isFontFile(file),
-          });
-        }
-      }
       // A probed file that skips on 'empty' had its content READ (the
       // extractor ran and found no text) — readable again, resolve the row.
       // Metadata-only skips (unsupported_mime, shortcut_unverified_size,
@@ -787,7 +730,6 @@ export async function openDayBatch(
       countLostToError(o.error);
       return;
     }
-    foldersWithText.add(file.parents?.[0] ?? parentPathOf(file));
     const res = o.res!;
 
     try {
@@ -1107,74 +1049,13 @@ export async function openDayBatch(
     mergeStarted = true;
     await enqueueDrain();
 
-    // ── Binaries-only folders → asset observations ─────────────────────────
-    // One name-only LLM call per folder whose every file skipped extraction
-    // on mime. The model judges whether it's a meaningful asset collection
-    // (Fonts, Logos, Brand Assets…) and emits the location fact + any asset
-    // facts the names establish; non-collections return empty. Routing is
-    // deterministic from the folder's attribution — campaign zone to the
-    // campaign's bucket, account zone to the account bucket — except a
-    // folder of nothing but fonts: a font is not a campaign, so its
-    // observations go to the account wherever the folder sits (the brand's
-    // type is an account fact).
-    //
-    // The calls are independent (each sees only its own folder), so they run
-    // in parallel (D54); their results are applied in folder order, so the
-    // observations and the log are the same as a one-at-a-time pass.
-    const assetFolders = Array.from(binaryOnlyFolders).filter(
-      ([folderKey]) => !foldersWithText.has(folderKey),
-    );
-    const assetResults = await runWithConcurrency(
-      assetFolders,
-      config.SYNTH_CONCURRENCY,
-      async ([, bf]) => {
-        try {
-          const res = await timed('interpret_asset_folder', () =>
-            interpretAssetFolder({
-              accountName: ctx.accountName,
-              campaignName:
-                bf.attribution.ownerType === 'campaign' ? bf.attribution.campaignName : null,
-              folderPath: bf.folderPath,
-              fileNames: bf.fileNames,
-            }),
-          );
-          return { ok: true as const, res };
-        } catch (err) {
-          return { ok: false as const, err };
-        }
-      },
-    );
-    const assetFoldersChecked = assetFolders.length;
-    let assetFolderObs = 0;
-    assetFolders.forEach(([, bf], i) => {
-      const r = assetResults[i]!;
-      if (!r.ok) {
-        log(`    ✗ asset-folder interpret failed for ${bf.folderPath}: ${summarizeError(r.err)}`);
-        // Not a file error (the files themselves skipped on mime), but the
-        // folder's asset observations are lost the same way — count only the
-        // transient class toward the re-run gate.
-        if (isTransientFailure(r.err)) transientFileErrors++;
-        return;
-      }
-      const res = r.res;
-      if (res.observations.length === 0) return;
-      log(
-        `    ◈ ${bf.folderPath}  (${bf.fileNames.length} binaries) → ${res.observations.length} asset obs  [${res.driver}]`,
-      );
-      const routeTo = bf.allFonts ? ACCOUNT_ATTRIBUTION : bf.attribution;
-      for (const obs of res.observations) {
-        pushRoutedObs(obs, bf.firstFileId, routeTo, 'asset_folder');
-        assetFolderObs++;
-      }
-    });
-
     // ── Creation gate: names and metadata never create a campaign ─────────
     // A NEW campaign is created only from a bucket that holds at least one
     // observation from a file whose content was extracted and interpreted.
-    // Asset-folder (and restricted-sighting) observations still attach to a
-    // campaign that exists, but alone they create nothing: the candidate is
-    // not synthesized and its observations are dropped, not rerouted (owner
-    // ruling, 2026-12-09 — six campaigns were once born from font folders).
+    // Restricted-sighting observations still attach to a campaign that
+    // exists, but alone they create nothing: the candidate is not
+    // synthesized and its observations are dropped, not rerouted (owner
+    // ruling, 2026-12-09).
     // "New" is checked against the DB as well: a cached structure map can
     // still call a folder a candidate after an earlier day created its row,
     // and persist then attaches to that row like an existing campaign.
@@ -1198,12 +1079,7 @@ export async function openDayBatch(
       for (const [key, b] of evidenceFree) {
         if (b.campaignFolderId !== null && rowFolders.has(b.campaignFolderId)) continue;
         campaignBuckets.delete(key);
-        const assetOnly = b.observations.every((o) => o.origin === 'asset_folder');
-        log(
-          assetOnly
-            ? `    ◌ ${b.campaignName}: asset-folder evidence only — no campaign created`
-            : `    ◌ ${b.campaignName}: no interpreted-file evidence (asset-folder / restricted-file only) — no campaign created`,
-        );
+        log(`    ◌ ${b.campaignName}: restricted-file evidence only — no campaign created`);
       }
     }
 
@@ -1298,11 +1174,6 @@ export async function openDayBatch(
     if (unknownCampaignToAccount > 0) {
       log(
         `    ↑ ${unknownCampaignToAccount} unknown-campaign obs converted to account observations (no phantoms)`,
-      );
-    }
-    if (assetFoldersChecked > 0) {
-      log(
-        `    ◈ Binaries-only folders: ${assetFoldersChecked} checked → ${assetFolderObs} asset obs`,
       );
     }
     if (ideaCtx && ideaCtx.stats.deckFiles > 0) {

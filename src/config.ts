@@ -173,7 +173,7 @@ const EnvSchema = z.object({
   GEMINI_TIMEOUT_INTERPRET_MS: timeoutMs('120000'),
   GEMINI_TIMEOUT_DISTILL_MS: timeoutMs('240000'),
   GEMINI_TIMEOUT_CLASSIFY_MS: timeoutMs('420000'),
-  /** Every other Gemini call (synthesis, ideas, asset folders, merges…). */
+  /** Every other Gemini call (synthesis, ideas, merges…). */
   GEMINI_TIMEOUT_DEFAULT_MS: timeoutMs('300000'),
 
   /**

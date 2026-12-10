@@ -16,7 +16,6 @@ const m = vi.hoisted(() => ({
   restrictedUpdateMany: vi.fn(),
   extractIdeaCandidates: vi.fn(),
   mergeIdeaCandidates: vi.fn(),
-  interpretAssetFolder: vi.fn(),
   captured: [] as string[],
 }));
 const { snapshotCreate, extractText, interpretFile, queryRaw, info, warn, captured } = m;
@@ -52,7 +51,6 @@ vi.mock('../../drive/idea-scan', async (importActual) => ({
   extractIdeaCandidates: m.extractIdeaCandidates,
   mergeIdeaCandidates: m.mergeIdeaCandidates,
 }));
-vi.mock('../../drive/asset-folder', () => ({ interpretAssetFolder: m.interpretAssetFolder }));
 vi.mock('../output', async (importActual) => ({
   ...(await importActual<typeof import('../output')>()),
   log: (line = '') => void m.captured.push(line),
@@ -136,7 +134,6 @@ beforeEach(() => {
   m.restrictedUpdateMany.mockResolvedValue({ count: 0 });
   m.extractIdeaCandidates.mockResolvedValue(null);
   m.mergeIdeaCandidates.mockResolvedValue(undefined);
-  m.interpretAssetFolder.mockResolvedValue({ observations: [], driver: 'mock' });
   extractText.mockResolvedValue({
     kind: 'ok',
     text: 'brief text',
@@ -448,24 +445,6 @@ describe('the gate and its neighbours', () => {
 
     expect(interpretFile).not.toHaveBeenCalled();
     expect(rows()[0]).toMatchObject({ skipReason: 'content_unchanged' });
-  });
-
-  it('an unchanged file still marks its folder as having text: no spurious asset-folder call', async () => {
-    const report = pdf('report', { md5Checksum: 'abc' });
-    queryRaw.mockResolvedValue([prior('report', binaryContentHash(report, ZONE, false)!)]);
-    extractText.mockImplementation(async (f: TraversedFile) =>
-      f.mimeType.startsWith('image/')
-        ? { kind: 'skip', reason: 'unsupported_mime' }
-        : { kind: 'ok', text: 'text', contentHash: 'md5', extractor: 'pdf' },
-    );
-
-    await processBatch(
-      [report, doc('logo', { mimeType: 'image/png', name: 'logo.png' })],
-      opts(GATE),
-    );
-
-    expect(rows()[0]).toMatchObject({ skipReason: 'content_unchanged' });
-    expect(m.interpretAssetFolder).not.toHaveBeenCalled();
   });
 
   it('a file on the restricted worklist is always read (the probe), then resolved if unchanged', async () => {

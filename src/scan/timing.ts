@@ -69,7 +69,6 @@ const PHASE_LABELS: Record<string, string> = {
   interpret_file: 'Interpret file (per-file LLM)',
   idea_extract: 'Idea extraction (per-deck LLM)',
   idea_merge: 'Idea match/merge (serial LLM+DB)',
-  interpret_asset_folder: 'Asset folders (name-only LLM)',
   distill: 'Distill (per-entity LLM)',
   synthesis: 'Synthesize (per-entity LLM)',
   db_writes: 'DB writes (persistTarget)',
