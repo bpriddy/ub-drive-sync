@@ -210,7 +210,7 @@ function deps(claims: ClaimedRequest[][]) {
     },
     limits,
     emit: (line) => lines.push(line),
-    lock: async () => ({ release: async () => undefined }),
+    lock: async () => ({ release: async () => undefined, lost: new AbortController().signal }),
   };
   return { d, lines };
 }
