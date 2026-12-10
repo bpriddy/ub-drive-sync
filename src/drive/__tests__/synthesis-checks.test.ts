@@ -41,7 +41,7 @@ describe('checkSynthesisOutput — citations', () => {
       output: out(line),
     });
     expect(r.output.generalContext).toBe(line);
-    expect(r.report).toEqual({ repaired: [], dropped: [], unsourced: [], mergesRestored: 0 });
+    expect(r.report).toEqual({ repaired: [], dropped: [], unsourced: [], rewordedMerges: [] });
   });
 
   it('repairs an id one character off the one input id near it', () => {
@@ -98,70 +98,80 @@ describe('checkSynthesisOutput — citations', () => {
   });
 });
 
-describe('checkSynthesisOutput — additive merges', () => {
+describe('checkSynthesisOutput — additive merges (reported, never repaired)', () => {
   const prior = `- Chevy's tagline is Together Let's Drive. [src: ${A}]`;
+  const newFact = {
+    text: "The Silverado HD :30 script ends on Together Let's Drive.",
+    source_file_ids: [B],
+  };
 
-  it('accepts a merge that keeps the prior text and appends a detail', () => {
-    const merged = `- Chevy's tagline is Together Let's Drive, and it closes the Silverado HD :30 script. [src: ${A}, ${B}]`;
+  it('accepts a merge that keeps the prior text, ignoring case, quotes and the closing period', () => {
+    const merged = `- chevy\u2019s tagline is Together Let's Drive, and it closes the Silverado HD :30 script. [src: ${A}, ${B}]`;
     const r = checkSynthesisOutput({
       prior: { ...NONE, generalContext: prior },
-      newBullets: [
-        { text: "The Silverado HD :30 script ends on Together Let's Drive.", source_file_ids: [B] },
-      ],
+      newBullets: [newFact],
       output: out(merged),
     });
     expect(r.output.generalContext).toBe(merged);
-    expect(r.report.mergesRestored).toBe(0);
+    expect(r.report.rewordedMerges).toEqual([]);
   });
 
-  it('puts back a prior bullet a merge rewrote, and keeps the new fact as its own bullet', () => {
-    const rewritten = `- Chevy uses Together Let's Drive across its truck scripts. [src: ${A}, ${B}]`;
-    const fact = "The Silverado HD :30 script ends on Together Let's Drive.";
+  it('reports a merge that reworded the prior bullet, and leaves the answer as it is', () => {
+    const answer = `- Another bullet. [src: ${C}]\n- Chevy uses Together Let's Drive across its truck scripts. [src: ${A}, ${B}]`;
     const r = checkSynthesisOutput({
       prior: { ...NONE, generalContext: `- Another bullet. [src: ${C}]\n${prior}` },
-      newBullets: [{ text: fact, source_file_ids: [B] }],
-      output: out(`- Another bullet. [src: ${C}]\n${rewritten}`),
+      newBullets: [newFact],
+      output: out(answer),
     });
-    expect(r.output.generalContext).toBe(
-      `- Another bullet. [src: ${C}]\n${prior}\n- ${fact} [src: ${B}]`,
-    );
-    expect(r.report.mergesRestored).toBe(1);
+    expect(r.output.generalContext).toBe(answer);
+    expect(r.report.rewordedMerges).toEqual([
+      {
+        prior,
+        merged: `- Chevy uses Together Let's Drive across its truck scripts. [src: ${A}, ${B}]`,
+      },
+    ]);
   });
 
-  it('keeps the expiry of a rewritten transient merge on the facts put in its place', () => {
-    const p = `- Chevy is planning a social series. [expires: 2025-03-31] [src: ${A}]`;
-    const r = checkSynthesisOutput({
-      prior: { ...NONE, generalTransient: p },
-      newBullets: [{ text: 'Mohawk Chevy will star.', source_file_ids: [B] }],
-      output: out('', {
-        generalTransient: `- A Mohawk Chevy series is planned. [expires: 2025-03-31] [src: ${A}, ${B}]`,
-      }),
-    });
-    expect(r.output.generalTransient).toBe(
-      `${p}\n- Mohawk Chevy will star. [expires: 2025-03-31] [src: ${B}]`,
-    );
-  });
-
-  it('leaves supersession alone: the prior keeps its sources while its text changes', () => {
-    const past = `- Headlines were set in Chevy Sans Bold until 2025. [src: ${A}]`;
-    const now = `- Headlines are set in Chevy Sans Black. [src: ${B}]`;
+  it('does not report supersession that keeps the prior sources', () => {
+    const answer = `- Headlines were set in Chevy Sans Bold until 2025. [src: ${A}]\n- Headlines are set in Chevy Sans Black. [src: ${B}]`;
     const r = checkSynthesisOutput({
       prior: { ...NONE, generalContext: `- Headlines are set in Chevy Sans Bold. [src: ${A}]` },
       newBullets: [{ text: 'Headlines are set in Chevy Sans Black.', source_file_ids: [B] }],
-      output: out(`${past}\n${now}`),
+      output: out(answer),
     });
-    expect(r.output.generalContext).toBe(`${past}\n${now}`);
-    expect(r.report.mergesRestored).toBe(0);
+    expect(r.output.generalContext).toBe(answer);
+    expect(r.report.rewordedMerges).toEqual([]);
   });
 
-  it('does not treat a new bullet citing a prior source as a merge while the prior stays', () => {
+  it('ignores a prior bullet that is still in the answer, even when another bullet cites its sources', () => {
     const fresh = `- A new fact from both files. [src: ${A}, ${B}]`;
     const r = checkSynthesisOutput({
       prior: { ...NONE, generalContext: prior },
       newBullets: [{ text: 'A new fact from both files.', source_file_ids: [A, B] }],
       output: out(`${prior}\n${fresh}`),
     });
-    expect(r.output.generalContext).toBe(`${prior}\n${fresh}`);
+    expect(r.report.rewordedMerges).toEqual([]);
+  });
+
+  it('ignores a prior bullet moved to the other section of its tier', () => {
+    const r = checkSynthesisOutput({
+      prior: { ...NONE, generalContext: prior },
+      newBullets: [newFact],
+      output: out(`- Unrelated. [src: ${A}, ${B}]`, { generalTransient: prior }),
+    });
+    expect(r.report.rewordedMerges).toEqual([]);
+  });
+
+  it('does not count sources that came from no new bullet as a merge (campaign merge has none)', () => {
+    const r = checkSynthesisOutput({
+      prior: {
+        ...NONE,
+        generalContext: `- Brief due July 15. [src: ${A}]\n- The brief is due on July 15. [src: ${B}]`,
+      },
+      newBullets: [],
+      output: out(`- The brief is due July 15. [src: ${A}, ${B}]`),
+    });
+    expect(r.report.rewordedMerges).toEqual([]);
   });
 
   it('checks each tier on its own', () => {
@@ -172,6 +182,6 @@ describe('checkSynthesisOutput — additive merges', () => {
         sensitiveContext: `- The ACD role is budgeted at $140K. [src: ${A}]`,
       }),
     });
-    expect(r.report.mergesRestored).toBe(0);
+    expect(r.report.rewordedMerges).toEqual([]);
   });
 });

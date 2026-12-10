@@ -23,14 +23,14 @@
  *      dropped. Each bullet ends with one "[src: a, b]" list.
  *
  *   2. Additive merges (D25 rule D). A merge keeps the prior bullet's text
- *      exactly and appends a detail. A prior bullet that is gone from the
- *      answer, while a bullet citing its sources plus more does not contain
- *      its text, was rewritten, not merged: the prior bullet is put back as it
- *      was, and when the rewritten bullet kept no prior text at all, it is
- *      replaced by the new facts it drew on, as their own bullets.
- *
- * Supersession (rule B) keeps a prior bullet's sources unchanged while it
- * rewrites the text to past tense, so it never looks like a merge here.
+ *      exactly and appends a detail. A prior bullet whose text is gone from
+ *      its tier, while a bullet citing its sources plus a new bullet's
+ *      sources does not keep its text, is REPORTED as a reworded merge. It
+ *      is not repaired: in code a reworded merge looks just like a correct
+ *      supersession (the prior rewritten to past tense, sometimes citing the
+ *      new file too), and putting the prior back would leave two conflicting
+ *      statements of the same thing, which the record must never hold. The
+ *      prompt carries the rule; the report measures how well it holds.
  */
 
 export interface QuadSections {
@@ -60,8 +60,8 @@ export interface SynthesisCheckReport {
   dropped: string[];
   /** Bullets left with no source after the citation check. */
   unsourced: string[];
-  /** Prior bullets put back because a merge rewrote them. */
-  mergesRestored: number;
+  /** Prior bullets a merge seems to have reworded (reported, not repaired). */
+  rewordedMerges: Array<{ prior: string; merged: string }>;
 }
 
 const SRC_RE = /\s*\[src:\s*([^\]]*)\]/g;
@@ -90,7 +90,7 @@ export function checkSynthesisOutput(args: {
     repaired: [],
     dropped: [],
     unsourced: [],
-    mergesRestored: 0,
+    rewordedMerges: [],
   };
 
   const knownIds = new Set<string>();
@@ -108,18 +108,14 @@ export function checkSynthesisOutput(args: {
     );
   }
 
+  const newIds = new Set(args.newBullets.flatMap((b) => b.source_file_ids));
   for (const tier of TIERS) {
-    const priorLines = tier.flatMap((key) => bulletLines(args.prior[key]));
-    for (const key of tier) {
-      sections[key] = restoreRewrittenMerges(
-        sections,
-        tier,
-        key,
-        priorLines,
-        args.newBullets,
-        report,
-      );
-    }
+    findRewordedMerges(
+      tier.flatMap((key) => bulletLines(args.prior[key])),
+      tier.flatMap((key) => sections[key].filter(isBullet)),
+      newIds,
+      report,
+    );
   }
 
   const output = {} as QuadSections;
@@ -195,72 +191,41 @@ export function editDistanceWithin(a: string, b: string, max: number): boolean {
 
 // ── Additive merges ─────────────────────────────────────────────────────────
 
-function restoreRewrittenMerges(
-  sections: Record<SectionKey, string[]>,
-  tier: ReadonlyArray<SectionKey>,
-  key: SectionKey,
+function findRewordedMerges(
   priorLines: ReadonlyArray<string>,
-  newBullets: ReadonlyArray<NewBullet>,
+  outLines: ReadonlyArray<string>,
+  newIds: ReadonlySet<string>,
   report: SynthesisCheckReport,
-): string[] {
-  const tierLines = new Set(tier.flatMap((k) => sections[k]).map((l) => l.trim()));
-  const missing = priorLines.filter((p) => !tierLines.has(p.trim()) && sourceIdsOf(p).length > 0);
-  if (missing.length === 0) return sections[key];
-
-  const out: string[] = [];
-  const restored = new Set<string>();
-  for (const line of sections[key]) {
-    if (!isBullet(line)) {
-      out.push(line);
-      continue;
-    }
-    const ids = sourceIdsOf(line);
-    const merged = missing.filter((p) => !restored.has(p) && isStrictSubset(sourceIdsOf(p), ids));
-    if (merged.length === 0) {
-      out.push(line);
-      continue;
-    }
-    const body = factOf(line);
-    const kept = merged.filter((p) => keepsText(body, factOf(p)));
-    const rewritten = merged.filter((p) => !kept.includes(p));
-    if (rewritten.length === 0) {
-      out.push(line);
-      continue;
-    }
-    for (const p of rewritten) {
-      out.push(p.trim());
-      restored.add(p);
-      report.mergesRestored++;
-    }
-    if (kept.length > 0) {
-      out.push(line);
-      continue;
-    }
-    // Nothing of a prior bullet survived in it: replace it with the new
-    // facts it drew on, as their own bullets.
-    const expires = line.match(EXPIRES_RE)?.[0];
-    for (const b of newBullets) {
-      if (!b.source_file_ids.some((id) => ids.includes(id))) continue;
-      const fact = b.text.trim();
-      if (out.some((l) => factOf(l).includes(fact))) continue;
-      out.push(`- ${fact}${expires ? ` ${expires}` : ''} [src: ${b.source_file_ids.join(', ')}]`);
+): void {
+  const outFacts = new Set(outLines.map((l) => normalized(factOf(l))));
+  for (const prior of priorLines) {
+    const fact = normalized(factOf(prior));
+    if (outFacts.has(fact)) continue;
+    const priorIds = sourceIdsOf(prior);
+    if (priorIds.length === 0) continue;
+    for (const line of outLines) {
+      const ids = sourceIdsOf(line);
+      const added = ids.filter((id) => !priorIds.includes(id));
+      const isMerge =
+        added.length > 0 &&
+        priorIds.every((id) => ids.includes(id)) &&
+        added.every((id) => newIds.has(id));
+      if (isMerge && !normalized(factOf(line)).includes(fact.replace(/[.;]+$/, ''))) {
+        report.rewordedMerges.push({ prior, merged: line });
+      }
     }
   }
-  return out;
 }
 
-/**
- * Whether a merged bullet's text keeps a prior bullet's text. Whitespace runs
- * count as one space, and the prior's closing period may give way to the
- * appended detail ("… is X." → "… is X, and Y.").
- */
-function keepsText(merged: string, prior: string): boolean {
-  const squash = (s: string): string => s.replace(/\s+/g, ' ').trim();
-  return squash(merged).includes(squash(prior).replace(/[.;]+$/, ''));
-}
-
-function isStrictSubset(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
-  return a.length > 0 && a.length < b.length && a.every((id) => b.includes(id));
+/** Case, quote style, whitespace and a closing period don't count as rewording. */
+function normalized(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[\u2018\u2019\u201b`]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[.;]+$/, '');
 }
 
 // ── Bullet parsing ──────────────────────────────────────────────────────────

@@ -1796,8 +1796,8 @@ export async function openDayBatch(
             );
           if (checks.unsourced.length > 0)
             wlog(`      ⚠ ${checks.unsourced.length} bullet(s) with no source`);
-          if (checks.mergesRestored > 0)
-            wlog(`      ⚠ ${checks.mergesRestored} rewritten merge(s): prior bullet(s) restored`);
+          for (const m of checks.rewordedMerges)
+            wlog(`      ⚠ reworded merge: "${m.prior.trim()}" → "${m.merged.trim()}"`);
           const bullets = renderAtAGlanceBullets({
             entityType: target.entityType,
             ...(target.entityType === 'account'

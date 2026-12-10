@@ -197,7 +197,7 @@ export async function mergeCampaignMarkdowns(args: {
       citationsRepaired: checks.repaired.length,
       citationsDropped: checks.dropped.length,
       unsourcedBullets: checks.unsourced.length,
-      mergesRestored: checks.mergesRestored,
+      rewordedMerges: checks.rewordedMerges.length,
     },
     '[campaign-merge-synthesizer] merged markdown via status-synthesis prompt',
   );
