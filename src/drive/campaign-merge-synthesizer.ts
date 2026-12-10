@@ -33,6 +33,7 @@ import {
   renderStatusSynthesisV1Prompt,
   STATUS_SYNTHESIS_V1_VERSION,
 } from './status-synthesis';
+import { checkSynthesisOutput } from './synthesis-checks';
 
 const MODEL = DEFAULT_GEMINI_MODEL;
 const TEMPERATURE = 0.2;
@@ -101,10 +102,7 @@ export async function mergeCampaignMarkdowns(args: {
   const priorGeneralTransientRaw = concatSections(variantMarkdowns, (md) =>
     md ? extractTransientSection(md) : null,
   );
-  const priorGeneralTransient = pruneExpiredTransientBullets(
-    priorGeneralTransientRaw,
-    scanDay,
-  );
+  const priorGeneralTransient = pruneExpiredTransientBullets(priorGeneralTransientRaw, scanDay);
 
   const priorSensitiveContext = concatSensitive(variantMarkdowns, (md) =>
     md ? extractContextSection(md) : null,
@@ -112,10 +110,7 @@ export async function mergeCampaignMarkdowns(args: {
   const priorSensitiveTransientRaw = concatSensitive(variantMarkdowns, (md) =>
     md ? extractTransientSection(md) : null,
   );
-  const priorSensitiveTransient = pruneExpiredTransientBullets(
-    priorSensitiveTransientRaw,
-    scanDay,
-  );
+  const priorSensitiveTransient = pruneExpiredTransientBullets(priorSensitiveTransientRaw, scanDay);
 
   const atAGlanceMap = campaignFieldsAsMap(canonicalState);
   const bullets = renderAtAGlanceBullets({
@@ -164,7 +159,16 @@ export async function mergeCampaignMarkdowns(args: {
     tag: `campaign_merge.${STATUS_SYNTHESIS_V1_VERSION}`,
   });
 
-  const parsed = parseQuadContextOutput(res.text);
+  const { output: parsed, report: checks } = checkSynthesisOutput({
+    prior: {
+      generalContext: priorGeneralContext,
+      generalTransient: priorGeneralTransient,
+      sensitiveContext: priorSensitiveContext,
+      sensitiveTransient: priorSensitiveTransient,
+    },
+    newBullets: [],
+    output: parseQuadContextOutput(res.text),
+  });
 
   const status = assembleStatusMarkdown({
     editedAt: scanDay,
@@ -190,6 +194,10 @@ export async function mergeCampaignMarkdowns(args: {
       hadSensitiveContext: !!priorSensitiveContext,
       hadSensitiveTransient: !!priorSensitiveTransient,
       mergedHasSensitive: !!sensitive,
+      citationsRepaired: checks.repaired.length,
+      citationsDropped: checks.dropped.length,
+      unsourcedBullets: checks.unsourced.length,
+      mergesRestored: checks.mergesRestored,
     },
     '[campaign-merge-synthesizer] merged markdown via status-synthesis prompt',
   );

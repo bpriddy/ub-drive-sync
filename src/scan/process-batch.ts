@@ -42,6 +42,7 @@ import {
   renderStatusSynthesisV1Prompt,
   STATUS_SYNTHESIS_V1_VERSION,
 } from '../drive/status-synthesis';
+import { checkSynthesisOutput } from '../drive/synthesis-checks';
 import type { Attributor, EntityAttribution } from '../drive/structure';
 import {
   createIdeaScanContext,
@@ -1746,6 +1747,9 @@ export async function openDayBatch(
             editedAt,
           );
 
+          const priorGeneralContext = extractContextSection(target.priorStatusMarkdown ?? '');
+          const priorSensitiveContext = extractContextSection(target.priorSensitiveMarkdown ?? '');
+
           const renderedPrompt = renderStatusSynthesisV1Prompt({
             entityType: target.entityType,
             entityName: target.entityName,
@@ -1756,9 +1760,8 @@ export async function openDayBatch(
                   ? `campaign: ${target.pieceCampaignName ?? '?'} · account: ${ctx.accountName}`
                   : null,
             // Merge per-tier × per-durability against prior bullets (D25 + D23).
-            currentContextBullets: extractContextSection(target.priorStatusMarkdown ?? '') ?? null,
-            currentSensitiveBullets:
-              extractContextSection(target.priorSensitiveMarkdown ?? '') ?? null,
+            currentContextBullets: priorGeneralContext,
+            currentSensitiveBullets: priorSensitiveContext,
             currentGeneralTransientBullets: priorGeneralTransient,
             currentSensitiveTransientBullets: priorSensitiveTransient,
             scanDay: editedAt,
@@ -1776,7 +1779,25 @@ export async function openDayBatch(
           );
           // Parse the quad-output. If delimiters are missing, the parser
           // gates the whole response as sensitive — safer than leaking.
-          const parsed = parseQuadContextOutput(res.text);
+          // Then the citation and additive-merge checks (#143).
+          const { output: parsed, report: checks } = checkSynthesisOutput({
+            prior: {
+              generalContext: priorGeneralContext,
+              generalTransient: priorGeneralTransient,
+              sensitiveContext: priorSensitiveContext,
+              sensitiveTransient: priorSensitiveTransient,
+            },
+            newBullets: approvedAdditionalUpdates,
+            output: parseQuadContextOutput(res.text),
+          });
+          if (checks.repaired.length + checks.dropped.length > 0)
+            wlog(
+              `      ⚠ citations: ${checks.repaired.length} repaired, ${checks.dropped.length} dropped (${[...checks.repaired.map((r) => `${r.from}→${r.to}`), ...checks.dropped].join(', ')})`,
+            );
+          if (checks.unsourced.length > 0)
+            wlog(`      ⚠ ${checks.unsourced.length} bullet(s) with no source`);
+          if (checks.mergesRestored > 0)
+            wlog(`      ⚠ ${checks.mergesRestored} rewritten merge(s): prior bullet(s) restored`);
           const bullets = renderAtAGlanceBullets({
             entityType: target.entityType,
             ...(target.entityType === 'account'
