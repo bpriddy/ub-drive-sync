@@ -1,13 +1,13 @@
 /**
- * drive/listing-pages.ts — the flat listings, one files.list page at a time
+ * drive/listing-pages.ts — the flat listing, one files.list page at a time
  * (gcp-universal-backend D54, ub-drive-sync#115 item H).
  *
- * listSharedDriveFiles (client.ts) and listSubtreeFiles (subtree.ts) return a
- * drive's whole listing as one array; on a big drive that array is most of
- * the job's memory (Diageo NYC peaked at 1.45 GB of 2 GiB). These generators
- * make the same calls and build the same TraversedFiles, but yield each page
- * as it arrives, so a caller that writes pages out (the backfill queue,
- * backfill/queue-listing.ts) holds one page at a time.
+ * listSubtreeFiles (subtree.ts) returns a drive's whole listing as one array;
+ * on a big drive that array is most of the job's memory (Diageo NYC peaked at
+ * 1.45 GB of 2 GiB). This generator makes the same calls and builds the same
+ * TraversedFiles, but yields each page as it arrives, so a caller that
+ * writes pages out (the backfill queue, backfill/queue-listing.ts) holds one
+ * page at a time.
  *
  * What still grows with the drive: the subtree listing's folder map (one
  * entry per folder, as listSubtreeFiles holds) and the set of file ids seen
@@ -19,12 +19,10 @@ import {
   driveClient,
   FlatListingUnavailableError,
   flatFileFields,
-  fileFields,
   LIST_PAGE_SIZE,
   listAllFoldersInDrive,
   photoTaken,
   runThroughDriveLimiter,
-  type FlatListOptions,
 } from './client';
 import { contentMarkers } from './file-markers';
 import {
@@ -39,7 +37,7 @@ import type { TraversedFile } from './types';
 
 const NOT_FOLDERS = 'trashed = false and mimeType != "application/vnd.google-apps.folder"';
 
-/** The TraversedFile listSharedDriveFiles and listSubtreeFiles build, at `path`. */
+/** The TraversedFile listSubtreeFiles builds, at `path`. */
 function toTraversedFile(f: drive_v3.Schema$File, path: string): TraversedFile {
   return {
     id: f.id!,
@@ -63,48 +61,6 @@ function toTraversedFile(f: drive_v3.Schema$File, path: string): TraversedFile {
       : {}),
     ...contentMarkers(f),
   };
-}
-
-/**
- * listSharedDriveFiles, page by page: the same request (fileFields(), the
- * limiter without a transient retry, `orderBy` default 'createdTime asc'), the
- * same files (path = name) in the same order. A page Drive returns empty is
- * skipped; `maxFiles` cuts the last page short.
- */
-export async function* listSharedDriveFilePages(
-  driveId: string,
-  options: FlatListOptions = {},
-): AsyncGenerator<TraversedFile[]> {
-  const client = await driveClient();
-  const maxFiles = options.maxFiles ?? null;
-  const orderBy = options.orderBy ?? 'createdTime asc';
-  let listed = 0;
-  let pageToken: string | undefined;
-  do {
-    const res = await runThroughDriveLimiter(() =>
-      client.files.list({
-        corpora: 'drive',
-        driveId,
-        q: NOT_FOLDERS,
-        orderBy,
-        fields: `nextPageToken, files(${fileFields()})`,
-        pageSize: LIST_PAGE_SIZE,
-        supportsAllDrives: true,
-        includeItemsFromAllDrives: true,
-        ...(pageToken ? { pageToken } : {}),
-      }),
-    );
-    const page: TraversedFile[] = [];
-    for (const f of res.data.files ?? []) {
-      if (!f.id || !f.name || !f.mimeType) continue;
-      page.push(toTraversedFile(f, f.name));
-      if (maxFiles !== null && listed + page.length >= maxFiles) break;
-    }
-    listed += page.length;
-    if (page.length > 0) yield page;
-    if (maxFiles !== null && listed >= maxFiles) return;
-    pageToken = res.data.nextPageToken ?? undefined;
-  } while (pageToken);
 }
 
 /**

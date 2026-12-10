@@ -32,7 +32,6 @@ import { logger } from '../logger';
 import { jitteredDelayMs } from '../backoff';
 import { isRateLimitError, RequestTimeoutError, withTransientRetry } from './retry';
 import { buildBotOAuthClient } from '../workspace';
-import { contentMarkers } from './file-markers';
 import { StartRatePacer } from './pacing';
 import { currentPriority } from '../sched/context';
 import type { LimitsObserver } from '../sched/types';
@@ -438,8 +437,7 @@ export function listingFailureCause(err: unknown): string {
  * sequential round-trips — minutes on a big drive. This is O(folders/1000)
  * paginated calls. The caller reconstructs the tree in memory from the
  * `parentId` pointers and cuts out the subtree of any root in the drive
- * (drive/folder-tree.ts). Mirrors listSharedDriveFiles for the folder
- * skeleton.
+ * (drive/folder-tree.ts).
  *
  * Each page retries transient faults (5xx, dropped sockets): one failed page
  * fails the whole sweep, where a walk would have skipped one subfolder.
@@ -557,77 +555,6 @@ export async function driveStartTime(folderId: string): Promise<string | null> {
     client.files.get({ fileId: folderId, fields: 'createdTime', supportsAllDrives: true }),
   );
   return res.data.createdTime ?? null;
-}
-
-/**
- * Flat-list every non-folder file in a shared drive, paginated and
- * (optionally) ordered. ONLY valid for shared-drive ids. A folder inside a
- * drive uses listSubtreeFiles (drive/subtree.ts) instead, which lists the
- * drive flat and cuts the folder's subtree out with breadcrumb paths.
- *
- * Used by backfill to skip the recursive walk for shared-drive-root entities.
- * Returns TraversedFile shape with `path = name` (no breadcrumb). The
- * per-file interpret prompt reads that path, so it stays as it is.
- */
-export interface FlatListOptions {
-  /** Stop after this many files. Use for capped iteration. */
-  maxFiles?: number;
-  /** `orderBy` value. Default 'createdTime asc' for "oldest first." */
-  orderBy?: string;
-}
-
-export async function listSharedDriveFiles(
-  driveId: string,
-  options: FlatListOptions = {},
-): Promise<import('./types').TraversedFile[]> {
-  const client = await driveClient();
-  const out: import('./types').TraversedFile[] = [];
-  const maxFiles = options.maxFiles ?? null;
-  const orderBy = options.orderBy ?? 'createdTime asc';
-  let pageToken: string | undefined;
-  do {
-    const res = await driveLimiterInstance().run(() =>
-      client.files.list({
-        corpora: 'drive',
-        driveId,
-        q: 'trashed = false and mimeType != "application/vnd.google-apps.folder"',
-        orderBy,
-        fields: `nextPageToken, files(${fileFields()})`,
-        pageSize: LIST_PAGE_SIZE,
-        supportsAllDrives: true,
-        includeItemsFromAllDrives: true,
-        ...(pageToken ? { pageToken } : {}),
-      }),
-    );
-    for (const f of res.data.files ?? []) {
-      if (!f.id || !f.name || !f.mimeType) continue;
-      out.push({
-        id: f.id,
-        name: f.name,
-        mimeType: f.mimeType,
-        ...(f.parents ? { parents: f.parents } : {}),
-        path: f.name, // flat list has no breadcrumb; degraded vs traversal
-        modifiedTime: f.modifiedTime ?? null,
-        modifiedByEmail: f.lastModifyingUser?.emailAddress ?? null,
-        createdTime: f.createdTime ?? null,
-        ...photoTaken(f),
-        size: f.size ? Number(f.size) : null,
-        isFolder: false,
-        ...(f.shortcutDetails?.targetId && f.shortcutDetails?.targetMimeType
-          ? {
-              shortcutTarget: {
-                id: f.shortcutDetails.targetId,
-                mimeType: f.shortcutDetails.targetMimeType,
-              },
-            }
-          : {}),
-        ...contentMarkers(f),
-      });
-      if (maxFiles !== null && out.length >= maxFiles) return out;
-    }
-    pageToken = res.data.nextPageToken ?? undefined;
-  } while (pageToken);
-  return out;
 }
 
 /**

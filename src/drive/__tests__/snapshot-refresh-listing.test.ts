@@ -151,7 +151,7 @@ describe('refreshFileSnapshots over a fake Drive', () => {
 
     await refreshFileSnapshots({ confirm: true });
 
-    // listSharedDriveFiles would have left the bare file names as paths.
+    // A file at the top of the drive sits right under the account name.
     expect(plan()).toEqual([
       ['f-brief', 'Acme / Launch / brief.pdf', 'camp-launch'],
       ['f-top', 'Acme / top.pdf', null],

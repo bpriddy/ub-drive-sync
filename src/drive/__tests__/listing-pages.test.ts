@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fakeDriveApi, file, folder, listCalls, resetFakeDrive, type FakeItem } from './fake-drive';
+import { fakeDriveApi, file, folder, resetFakeDrive, type FakeItem } from './fake-drive';
 import type { TraversedFile } from '../types';
 
 // The page listings (D54 item H) against the whole-array ones they replace,
@@ -12,8 +12,7 @@ vi.mock('../../config', () => ({
 }));
 
 const { gatherFilesAuto, gatherFilePagesAuto } = await import('../../backfill/discovery');
-const { listSharedDriveFiles } = await import('../client');
-const { listSharedDriveFilePages, listSubtreeFilePages } = await import('../listing-pages');
+const { listSubtreeFilePages } = await import('../listing-pages');
 const { listSubtreeFiles } = await import('../subtree');
 const { setLogCapture } = await import('../../scan/output');
 
@@ -57,29 +56,6 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('listSharedDriveFilePages', () => {
-  it('yields listSharedDriveFiles page by page, with the same calls', async () => {
-    resetFakeDrive({ driveId: DRIVE, items: BIG });
-    const whole = await listSharedDriveFiles(DRIVE);
-    const wholeCalls = listCalls().map((c) => c.params);
-    resetFakeDrive({ driveId: DRIVE, items: BIG });
-    const pages = await collect(listSharedDriveFilePages(DRIVE));
-    expect(pages.map((p) => p.length)).toEqual([1000, 1000, 346]);
-    expect(pages.flat()).toEqual(whole);
-    expect(listCalls().map((c) => c.params)).toEqual(wholeCalls);
-  });
-
-  it('maxFiles cuts the listing short, as listSharedDriveFiles does', async () => {
-    resetFakeDrive({ driveId: DRIVE, items: BIG });
-    const whole = await listSharedDriveFiles(DRIVE, { maxFiles: 1500 });
-    resetFakeDrive({ driveId: DRIVE, items: BIG });
-    const pages = await collect(listSharedDriveFilePages(DRIVE, { maxFiles: 1500 }));
-    expect(pages.map((p) => p.length)).toEqual([1000, 500]);
-    expect(pages.flat()).toEqual(whole);
-    expect(listCalls()).toHaveLength(2);
-  });
-});
-
 describe('listSubtreeFilePages', () => {
   it('yields listSubtreeFiles page by page: the same files, paths and stats', async () => {
     resetFakeDrive({ driveId: DRIVE, items: BIG });
@@ -106,6 +82,18 @@ describe('gatherFilePagesAuto', () => {
     resetFakeDrive({ driveId: DRIVE, items: BIG });
     const pages = await collect(gatherFilePagesAuto(DRIVE, 'Drive'));
     expect(pages.flat()).toEqual(whole);
+  });
+
+  it('a shared-drive root: each file carries its folder breadcrumb (#140)', async () => {
+    resetFakeDrive({ driveId: DRIVE, items: BIG });
+    const files = (await collect(gatherFilePagesAuto(DRIVE, 'Drive'))).flat();
+    const pathOf = new Map(files.map((f) => [f.id, f.path]));
+    expect(pathOf.get('in0')).toBe('Drive / Archive / Client A / in0.pdf');
+    expect(pathOf.get('in2')).toBe('Drive / Archive / Client A / 2026 / Launch / in2.pdf');
+    expect(pathOf.get('out0')).toBe('Drive / Other client / out0.pdf');
+    // The whole drive is in scope; a file whose parent is not listed is not.
+    expect(files).toHaveLength(2345);
+    expect(pathOf.has('orphan')).toBe(false);
   });
 
   it('a folder inside a shared drive: the same files and paths as gatherFilesAuto', async () => {

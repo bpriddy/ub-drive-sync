@@ -1,6 +1,8 @@
 # Drive listing walkthrough (H3, #65)
 
 Status: walkthrough written before the change and reviewed; §7 and §8 record what was built.
+Since #140, `listSharedDriveFiles` is retired: a drive root is listed by `listSubtreeFiles` with the
+drive as its own root, so its files carry the walk's breadcrumb paths, not `path = name`.
 Base: `origin/main` `a17f00a`.
 Scope: how every entry point reaches `files.list` today, what a flat listing for roots inside a
 shared drive changes, and the diff for #65. The catch-up in #66 is the third consumer.
@@ -25,7 +27,7 @@ backfill-pending ─► processOne ─► runBackfill (src/backfill/run.ts)   (b
   └─ Discover files, only when the drive has no backfill queue yet (chunk 1, D53)
        ├─ gatherFilesAuto(root)                (src/backfill/discovery.ts)
        │    ├─ probeFolder(root)
-       │    ├─ root IS the drive  → listSharedDriveFiles(driveId, orderBy createdTime)
+       │    ├─ root IS the drive  → listSharedDriveFiles(driveId, orderBy createdTime)   (#140: listSubtreeFiles(driveId))
        │    └─ otherwise          → gatherFilesRecursive → traverseFolder → listFolderChildren per folder
        └─ campaign scans: gatherFilesRecursive(piece folder) per piece   (always recursive)
 
@@ -82,7 +84,8 @@ same file. It does not add transient retry to `files.list`.
 - `buildTreeFromFlat`: the path is built on the way down from the root by the `parents[0]` pointers,
   in the same format. It is byte-identical to the walk for single-parent trees.
 - `listSharedDriveFiles`: `path = name`. The bootstrap of a drive-root account therefore feeds bare
-  file names as `file_path` into the per-file interpret prompt.
+  file names as `file_path` into the per-file interpret prompt. (Retired by #140: the drive root
+  now gets breadcrumb paths from `listSubtreeFiles`.)
 - Forward: `path = (folderPathById.get(parents[0]) || <account name>) + ' / ' + name`. Attribution
   everywhere uses `parents[0]` (`buildAttributor`); an unknown parent falls back to the account.
 
@@ -242,8 +245,9 @@ One commit per item, after a formatting-only commit (prettier on the four touche
      differently from the walk.
    - Fields are `FILE_FIELDS` + `version,md5Checksum`, carried as optional `TraversedFile` fields.
    - `gatherFilesAuto` sorts with the walk's own stable `createdTime` sort.
-   - The drive root keeps `listSharedDriveFiles` with `path = name`. My Drive roots, piece folders
-     and the refusal fallback keep the walk.
+   - The drive root keeps `listSharedDriveFiles` with `path = name` (until #140, which lists it
+     with `listSubtreeFiles` too). My Drive roots, piece folders and the refusal fallback keep the
+     walk.
 4. **Counters.** New lines and keys only:
    - pino INFO `[drive.structure] parent map`, with `kind=folders`, `root_kind`, `folders_listed`,
      `in_scope`, `out_of_scope`, `orphans`, `multi_parent` and `depth_cap`;
@@ -299,7 +303,7 @@ Expected calls:
 - **H3-2.** `createdTime` and `lastModifyingUser` stay; `version,md5Checksum` are added and carried.
   `trashed` is not requested: under `q: trashed = false` it is always false.
 - **H3-3.** The drive-root bootstrap keeps `path = name`. `listSubtreeFiles` gives #66 breadcrumbs for
-  any root, the drive root included.
+  any root, the drive root included. Reversed by #140: the bootstrap uses it for the drive root too.
 - **H3-4.** The forward counter is in, log only.
 - **H3-5.** Based on `origin/main`. The prettier commit is byte-identical to the forward-reliability
   branch's for the shared files.
@@ -314,4 +318,4 @@ Expected calls:
 - "A file moved out of the root's subtree increments an out of scope counter": a fresh listing cannot
   tell "moved out" from "never in". On the listing, `out_of_scope` measures the rest of the drive; a
   move-out shows only in the forward path (H3-4).
-- `listSharedDriveFiles`' `maxFiles` option has no caller.
+- `listSharedDriveFiles`' `maxFiles` option has no caller. (The function is gone since #140.)
