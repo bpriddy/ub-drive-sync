@@ -295,6 +295,27 @@ describe('runScheduler', () => {
     expect(summary.daysMerged).toBe(2);
   });
 
+  it('a failed claim is logged and retried at the next look, not fatal to the run', async () => {
+    w.queues.set('acc-a', [{ date: '2024-01-01', files: 1 }]);
+    w.queues.set('acc-b', [{ date: '2024-02-01', files: 1 }]);
+    const batches = [[req('req-a', 'acc-a', 5)], 'fail', [req('req-b', 'acc-b', 1)]] as const;
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((l: string) => void errors.push(l));
+    const { d } = deps([], {
+      claim: vi.fn(async () => {
+        const next = (batches as unknown as unknown[]).shift() ?? [];
+        if (next === 'fail') throw new Error('Transaction already closed');
+        const batch = next as ClaimedRequest[];
+        for (const r of batch) w.rows.set(r.id, 'running');
+        return batch;
+      }),
+    });
+    const summary = await runScheduler({ idleExitMs: 40, claimEveryMs: 2, deps: d });
+    spy.mockRestore();
+    expect(summary.scopes.map((s) => s.end)).toEqual(['done', 'done']);
+    expect(errors.some((l) => l.includes('sched.claim_failed'))).toBe(true);
+  });
+
   it('a trial limit hands the request back, queue intact, as the one pending row', async () => {
     w.queues.set('acc-a', [
       { date: '2024-01-01', files: 1 },
