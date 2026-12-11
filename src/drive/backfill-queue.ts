@@ -347,10 +347,19 @@ export async function claimPendingRequests(o: {
   }, schedulerTx());
 }
 
-/** The scheduler's transactions wait PERSIST_TX_MAX_WAIT_MS for a pooled connection (D54). */
-function schedulerTx(): { maxWait?: number } {
+/**
+ * The scheduler's transactions wait PERSIST_TX_MAX_WAIT_MS for a pooled
+ * connection (D54) and get SCHEDULER_TX_TIMEOUT_MS to finish. Prisma's 5 s
+ * default is too short under a full backfill: a claim took 6.45 s on
+ * 2026-12-10 (a busy event loop and a large queue) and its commit failed.
+ */
+const SCHEDULER_TX_TIMEOUT_MS = 60_000;
+
+function schedulerTx(): { maxWait?: number; timeout: number } {
   const maxWait = (config as { PERSIST_TX_MAX_WAIT_MS?: number }).PERSIST_TX_MAX_WAIT_MS;
-  return maxWait === undefined ? {} : { maxWait };
+  return maxWait === undefined
+    ? { timeout: SCHEDULER_TX_TIMEOUT_MS }
+    : { maxWait, timeout: SCHEDULER_TX_TIMEOUT_MS };
 }
 
 /** reclaimStaleRunning, for the scheduler: on start and every few minutes. */

@@ -478,12 +478,24 @@ async function runLocked(
           await d.reclaim();
           lastReclaim = d.now();
         }
-        const claimed = await d.claim({
-          modes: SCHEDULED_MODES,
-          limit: room,
-          excludeIds: [...excluded],
-          filter,
-        });
+        // A failed claim (its transaction timing out, say) is retried at the
+        // next look; it must not end the run and every scope open in it.
+        const claimed = await d
+          .claim({
+            modes: SCHEDULED_MODES,
+            limit: room,
+            excludeIds: [...excluded],
+            filter,
+          })
+          .catch((err: unknown) => {
+            console.error(
+              JSON.stringify({
+                msg: 'sched.claim_failed',
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            );
+            return [];
+          });
         for (const req of claimed) {
           excluded.add(req.id);
           const s = d.makeSource(req, {
