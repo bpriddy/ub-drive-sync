@@ -36,13 +36,12 @@ import {
   campaignFieldsAsMap,
   extractContextSection,
   extractTransientSection,
-  parseQuadContextOutput,
   pruneExpiredTransientBullets,
   renderAtAGlanceBullets,
-  renderStatusSynthesisV1Prompt,
   STATUS_SYNTHESIS_V1_VERSION,
 } from '../drive/status-synthesis';
 import { checkSynthesisOutput } from '../drive/synthesis-checks';
+import { synthesizeWindowed } from '../drive/windowed-synthesis';
 import type { Attributor, EntityAttribution } from '../drive/structure';
 import {
   createIdeaScanContext,
@@ -1750,45 +1749,56 @@ export async function openDayBatch(
           const priorGeneralContext = extractContextSection(target.priorStatusMarkdown ?? '');
           const priorSensitiveContext = extractContextSection(target.priorSensitiveMarkdown ?? '');
 
-          const renderedPrompt = renderStatusSynthesisV1Prompt({
-            entityType: target.entityType,
-            entityName: target.entityName,
-            parentContext:
-              target.entityType === 'campaign'
-                ? `account: ${ctx.accountName}`
-                : target.entityType === 'piece'
-                  ? `campaign: ${target.pieceCampaignName ?? '?'} · account: ${ctx.accountName}`
-                  : null,
-            // Merge per-tier × per-durability against prior bullets (D25 + D23).
-            currentContextBullets: priorGeneralContext,
-            currentSensitiveBullets: priorSensitiveContext,
-            currentGeneralTransientBullets: priorGeneralTransient,
-            currentSensitiveTransientBullets: priorSensitiveTransient,
-            scanDay: editedAt,
-            atAGlanceJson: JSON.stringify(atAGlanceMap, null, 2),
-            approvedFieldChangesJson: JSON.stringify([], null, 2),
-            approvedAdditionalUpdatesJson: JSON.stringify(approvedAdditionalUpdates, null, 2),
-          });
-          const res = await timed('synthesis', () =>
-            defaultLlm.complete({
-              model: DEFAULT_GEMINI_MODEL,
-              temperature: 0.2,
-              prompt: renderedPrompt,
-              tag: `backfill.${STATUS_SYNTHESIS_V1_VERSION}`,
+          const prior = {
+            generalContext: priorGeneralContext,
+            generalTransient: priorGeneralTransient,
+            sensitiveContext: priorSensitiveContext,
+            sensitiveTransient: priorSensitiveTransient,
+          };
+          // Windowed so no call can reach the output limit (#133): a short
+          // write-up and a small day are one call with the same prompt.
+          const { output: synthesized, report: windowing } = await timed('synthesis', () =>
+            synthesizeWindowed({
+              base: {
+                entityType: target.entityType,
+                entityName: target.entityName,
+                parentContext:
+                  target.entityType === 'campaign'
+                    ? `account: ${ctx.accountName}`
+                    : target.entityType === 'piece'
+                      ? `campaign: ${target.pieceCampaignName ?? '?'} · account: ${ctx.accountName}`
+                      : null,
+                scanDay: editedAt,
+                atAGlanceJson: JSON.stringify(atAGlanceMap, null, 2),
+                approvedFieldChangesJson: JSON.stringify([], null, 2),
+              },
+              // Merge per-tier × per-durability against prior bullets (D25 + D23).
+              prior,
+              newBullets: approvedAdditionalUpdates,
+              complete: async (prompt, kind) =>
+                (
+                  await defaultLlm.complete({
+                    model: DEFAULT_GEMINI_MODEL,
+                    temperature: 0.2,
+                    prompt,
+                    tag:
+                      kind === 'window'
+                        ? `backfill.${STATUS_SYNTHESIS_V1_VERSION}.window`
+                        : `backfill.${STATUS_SYNTHESIS_V1_VERSION}`,
+                  })
+                ).text,
+              log: wlog,
             }),
           );
-          // Parse the quad-output. If delimiters are missing, the parser
-          // gates the whole response as sensitive — safer than leaking.
-          // Then the citation and additive-merge checks (#143).
+          if (windowing.calls > 1)
+            wlog(
+              `      windowed: ${windowing.calls} calls · ${windowing.batches} batch(es) · up to ${windowing.maxWindows} window(s)`,
+            );
+          // The citation and additive-merge checks (#143).
           const { output: parsed, report: checks } = checkSynthesisOutput({
-            prior: {
-              generalContext: priorGeneralContext,
-              generalTransient: priorGeneralTransient,
-              sensitiveContext: priorSensitiveContext,
-              sensitiveTransient: priorSensitiveTransient,
-            },
+            prior,
             newBullets: approvedAdditionalUpdates,
-            output: parseQuadContextOutput(res.text),
+            output: synthesized,
           });
           if (checks.repaired.length + checks.dropped.length > 0)
             wlog(

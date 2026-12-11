@@ -18,6 +18,7 @@ import type { AccountObservation, CampaignObservation } from '../drive/interpret
 import { log } from './output';
 import type { EntityCtx } from './batch-types';
 import { keptPerOffice, personSetFields, writeRecord } from '../drive/record';
+import { distillBatches } from './distill-batches';
 
 // ── Distillation (the engine's structured-field step) ───────────────────────
 //
@@ -84,33 +85,49 @@ export async function runDistillation(
   notes: z.infer<typeof DistillationSchema>['notes'];
   driver: string;
 }> {
-  const observationsForPrompt = observations.map((o) => ({
-    ...o.observation,
-    source_file_id: o.sourceFileId,
-  }));
+  // In batches, so no call reconciles a whole busy day at once (#133): a
+  // 9,606-observation day overran the 1M-token input limit, and big days
+  // spent the whole output budget thinking. Each batch sees the field
+  // changes of the batches before it; a later proposal for a field wins.
+  const fieldChanges = new Map<
+    string,
+    z.infer<typeof DistillationSchema>['field_changes'][number]
+  >();
+  const notes: z.infer<typeof DistillationSchema>['notes'] = [];
+  let driver = '';
+  let state: Record<string, unknown> = { ...currentState };
+  for (const batch of distillBatches(observations)) {
+    const observationsForPrompt = batch.map((o) => ({
+      ...o.observation,
+      source_file_id: o.sourceFileId,
+    }));
 
-  const completion = await runPreset({
-    key: 'drive.distillation.v1',
-    responseSchema: distillationResponseSchema(entityType),
-    timeoutMs: config.GEMINI_TIMEOUT_DISTILL_MS,
-    variables: {
-      entity_type: entityType,
-      writable_fields_json: JSON.stringify(
-        entityType === 'account' ? ACCOUNT_WRITABLE_FIELDS : CAMPAIGN_WRITABLE_FIELDS,
-      ),
-      observations_json: JSON.stringify(observationsForPrompt, null, 2),
-      current_state_json: JSON.stringify(currentState, null, 2),
-      known_facts_json: JSON.stringify(knownFacts, null, 2),
-    },
-  });
+    const completion = await runPreset({
+      key: 'drive.distillation.v1',
+      responseSchema: distillationResponseSchema(entityType),
+      timeoutMs: config.GEMINI_TIMEOUT_DISTILL_MS,
+      variables: {
+        entity_type: entityType,
+        writable_fields_json: JSON.stringify(
+          entityType === 'account' ? ACCOUNT_WRITABLE_FIELDS : CAMPAIGN_WRITABLE_FIELDS,
+        ),
+        observations_json: JSON.stringify(observationsForPrompt, null, 2),
+        current_state_json: JSON.stringify(state, null, 2),
+        known_facts_json: JSON.stringify(knownFacts, null, 2),
+      },
+    });
 
-  const parsed = parseLlmJson<unknown>(completion.text);
-  const validated = DistillationSchema.parse(parsed);
-  return {
-    field_changes: validated.field_changes,
-    notes: validated.notes,
-    driver: completion.driver,
-  };
+    const parsed = parseLlmJson<unknown>(completion.text);
+    const validated = DistillationSchema.parse(parsed);
+    for (const fc of validated.field_changes) {
+      fieldChanges.delete(fc.field);
+      fieldChanges.set(fc.field, fc);
+      state = { ...state, [fc.field]: fc.proposed_value ?? null };
+    }
+    notes.push(...validated.notes);
+    driver = completion.driver;
+  }
+  return { field_changes: [...fieldChanges.values()], notes, driver };
 }
 
 // ── Apply helpers (cast + project to *_changes column shape) ─────────────────
