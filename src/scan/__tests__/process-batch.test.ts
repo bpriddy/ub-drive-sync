@@ -9,7 +9,6 @@ import { ApiError } from '@google/genai';
 const m = vi.hoisted(() => ({
   extractText: vi.fn(),
   interpretFile: vi.fn(),
-  interpretAssetFolder: vi.fn(),
   runDistillation: vi.fn(),
   persistTarget: vi.fn(),
   proposeTarget: vi.fn(),
@@ -41,7 +40,6 @@ vi.mock('../../prisma', () => ({
 }));
 vi.mock('../../drive/extract', () => ({ extractText: m.extractText }));
 vi.mock('../../drive/interpret', () => ({ interpretFile: m.interpretFile }));
-vi.mock('../../drive/asset-folder', () => ({ interpretAssetFolder: m.interpretAssetFolder }));
 vi.mock('../../drive/idea-scan', () => ({
   createIdeaScanContext: vi.fn(),
   extractIdeaCandidates: vi.fn(),
@@ -241,7 +239,7 @@ describe('processBatch — restricted-worklist write failures', () => {
   });
 });
 
-describe('processBatch — asset-folder evidence never creates a campaign', () => {
+describe('processBatch — restricted-file evidence never creates a campaign', () => {
   // "Spring" is a NEW campaign candidate (no row); "Q3 Launch" exists.
   const SPRING: EntityAttribution = {
     ownerType: 'campaign',
@@ -267,23 +265,12 @@ describe('processBatch — asset-folder evidence never creates a campaign', () =
     campaignName: null,
     campaignStatus: null,
   };
-  // Parent folder → zone. Two Spring folders so a test can hold a binaries-
-  // only folder and a document folder of the same candidate.
   const zones: Record<string, EntityAttribution> = {
     'folder-spring': SPRING,
-    'folder-spring-art': SPRING,
     'folder-q3': Q3,
   };
 
-  function binary(name: string, mimeType: string, parent: string): TraversedFile {
-    return {
-      ...file(name),
-      name,
-      mimeType,
-      parents: [parent],
-      path: `Account One / ${parent} / ${name}`,
-    };
-  }
+  /** A doc in a folder. "secret" is the one the bot can see but not read (403). */
   function doc(id: string, parent: string): TraversedFile {
     return { ...file(id), parents: [parent], path: `Account One / ${parent} / ${id}.gdoc` };
   }
@@ -303,145 +290,62 @@ describe('processBatch — asset-folder evidence never creates a campaign', () =
     );
   }
 
-  const ASSET_OBS = { text: 'The brand imagery lives here.', reasoning: 'names', confidence: 0.9 };
-  const NO_CAMPAIGN = '    ◌ Spring: asset-folder evidence only — no campaign created';
+  const PERMISSION_403 = { code: 403, errors: [{ reason: 'forbidden' }], message: 'forbidden' };
+  const NO_CAMPAIGN = '    ◌ Spring: restricted-file evidence only — no campaign created';
+  const RESTRICTED_OBS = expect.objectContaining({
+    sourceFileId: 'secret',
+    origin: 'restricted',
+  }) as unknown;
 
   beforeEach(() => {
-    m.extractText.mockImplementation(async (f: TraversedFile) =>
-      f.mimeType === 'application/vnd.google-apps.document'
-        ? { kind: 'ok', text: 'body', extractor: 'gdoc', contentHash: 'h' }
-        : { kind: 'skip', reason: 'unsupported_mime', detail: f.mimeType },
-    );
+    m.extractText.mockImplementation(async (f: TraversedFile) => {
+      if (f.id === 'secret') throw PERMISSION_403;
+      return { kind: 'ok', text: 'body', extractor: 'gdoc', contentHash: 'h' };
+    });
+    m.restrictedFindUnique.mockResolvedValue(null);
+    m.restrictedCreate.mockResolvedValue({});
     m.interpretFile.mockResolvedValue({
       account: [],
       campaign: [{ text: 'Spring launches in May.', reasoning: 'stated', confidence: 0.9 }],
       deckType: 'other',
       driver: 'stub',
     });
-    m.interpretAssetFolder.mockResolvedValue({ observations: [ASSET_OBS], driver: 'stub' });
   });
 
-  it('a font-only folder in a campaign zone feeds the account, not a campaign', async () => {
-    const outcome = await processBatch(
-      [
-        binary('Brand-Bold.otf', 'font/otf', 'folder-spring'),
-        binary('Brand-Regular.woff', 'application/octet-stream', 'folder-spring'),
-      ],
-      zonedOpts(),
-    );
-    const targets = persisted();
-    expect([...targets.keys()]).toEqual(['Account One']);
-    expect(targets.get('Account One')!.observations).toEqual([
-      { observation: ASSET_OBS, sourceFileId: 'Brand-Bold.otf' },
-    ]);
-    expect(outcome.campaignBuckets).toEqual([]);
-  });
-
-  it('a non-font binaries-only folder alone creates no new campaign', async () => {
-    const outcome = await processBatch(
-      [binary('hero.png', 'image/png', 'folder-spring')],
-      zonedOpts(),
-    );
-    expect(m.interpretAssetFolder).toHaveBeenCalledTimes(1);
+  it('a restricted file alone creates no new campaign', async () => {
+    const outcome = await processBatch([doc('secret', 'folder-spring')], zonedOpts());
     expect(m.persistTarget).not.toHaveBeenCalled();
     expect(outcome.campaignBuckets).toEqual([]);
     expect(outcome.synthesized).toEqual([]);
     expect(m.logLines).toContain(NO_CAMPAIGN);
   });
 
-  it('a mixed fonts-and-images folder keeps campaign routing, so creates nothing alone', async () => {
+  it('with one interpreted document the candidate is created, the sighting included', async () => {
     await processBatch(
-      [
-        binary('Brand-Bold.otf', 'font/otf', 'folder-spring'),
-        binary('hero.png', 'image/png', 'folder-spring'),
-      ],
-      zonedOpts(),
-    );
-    expect(m.persistTarget).not.toHaveBeenCalled();
-    expect(m.logLines).toContain(NO_CAMPAIGN);
-  });
-
-  it('with one interpreted document the candidate is created, asset observations included', async () => {
-    await processBatch(
-      [binary('hero.png', 'image/png', 'folder-spring-art'), doc('brief', 'folder-spring')],
+      [doc('secret', 'folder-spring'), doc('brief', 'folder-spring')],
       zonedOpts(),
     );
     const spring = persisted().get('Spring');
     expect(spring?.entityStatus).toBe('new');
-    expect(spring!.observations).toEqual([
-      expect.objectContaining({ sourceFileId: 'brief' }),
-      { observation: ASSET_OBS, sourceFileId: 'hero.png', origin: 'asset_folder' },
-    ]);
+    expect(spring!.observations).toEqual(
+      expect.arrayContaining([expect.objectContaining({ sourceFileId: 'brief' }), RESTRICTED_OBS]),
+    );
     expect(m.logLines.some((l) => l.includes('no campaign created'))).toBe(false);
   });
 
-  it('an existing campaign still receives asset observations', async () => {
-    await processBatch([binary('hero.png', 'image/png', 'folder-q3')], zonedOpts());
+  it('an existing campaign still receives the sighting', async () => {
+    await processBatch([doc('secret', 'folder-q3')], zonedOpts());
     const q3 = persisted().get('Q3 Launch');
     expect(q3?.entityStatus).toBe('existing');
-    expect(q3!.observations).toEqual([
-      { observation: ASSET_OBS, sourceFileId: 'hero.png', origin: 'asset_folder' },
-    ]);
+    expect(q3!.observations).toEqual([RESTRICTED_OBS]);
   });
 
-  it('a candidate whose folder already has a campaign row still receives them', async () => {
+  it('a candidate whose folder already has a campaign row still receives it', async () => {
     m.campaignFindMany.mockImplementation(async (args: { where: { driveFolderId?: unknown } }) =>
       args.where.driveFolderId ? [{ driveFolderId: 'folder-spring' }] : [],
     );
-    await processBatch([binary('hero.png', 'image/png', 'folder-spring')], zonedOpts());
+    await processBatch([doc('secret', 'folder-spring')], zonedOpts());
     expect(persisted().get('Spring')?.observations).toHaveLength(1);
     expect(m.logLines).not.toContain(NO_CAMPAIGN);
-  });
-});
-
-describe('processBatch — binaries-only folders', () => {
-  function image(id: string, folder: string): TraversedFile {
-    return {
-      ...file(id),
-      name: `${id}.otf`,
-      mimeType: 'font/otf',
-      parents: [folder],
-      path: `Account One / ${folder} / ${id}.otf`,
-    };
-  }
-
-  it('checks the folders in parallel and applies their results in folder order', async () => {
-    m.extractText.mockResolvedValue({ kind: 'skip', reason: 'unsupported_mime' });
-    // The first folder answers last: a one-at-a-time pass would take the sum.
-    const delay: Record<string, number> = {
-      'Account One / f1': 60,
-      'Account One / f2': 5,
-      'Account One / f3': 20,
-    };
-    let inFlight = 0;
-    let maxInFlight = 0;
-    m.interpretAssetFolder.mockImplementation(async (a: { folderPath: string }) => {
-      inFlight++;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      await new Promise((r) => setTimeout(r, delay[a.folderPath]));
-      inFlight--;
-      return {
-        observations: [{ text: `fonts in ${a.folderPath}`, reasoning: 'names', confidence: 0.9 }],
-        driver: 'stub',
-      };
-    });
-
-    await processBatch([image('a', 'f1'), image('b', 'f2'), image('c', 'f3')], opts('apply'));
-
-    expect(maxInFlight).toBe(2); // SYNTH_CONCURRENCY in this suite
-    const folderLines = m.logLines.filter((l) => l.includes('◈ Account One /'));
-    expect(folderLines.map((l) => l.trim().split('  ')[0])).toEqual([
-      '◈ Account One / f1',
-      '◈ Account One / f2',
-      '◈ Account One / f3',
-    ]);
-    const distilled = m.runDistillation.mock.calls.flatMap(
-      (c) => JSON.stringify(c).match(/fonts in Account One \/ f\d/g) ?? [],
-    );
-    expect(distilled).toEqual([
-      'fonts in Account One / f1',
-      'fonts in Account One / f2',
-      'fonts in Account One / f3',
-    ]);
   });
 });

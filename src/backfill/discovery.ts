@@ -4,10 +4,10 @@ import {
   isListingUnavailableError,
   LIST_PAGE_SIZE,
   listingFailureCause,
-  listSharedDriveFiles,
   probeFolder,
+  type SharedDriveProbe,
 } from '../drive/client';
-import { listSharedDriveFilePages, listSubtreeFilePages } from '../drive/listing-pages';
+import { listSubtreeFilePages } from '../drive/listing-pages';
 import type { ParentMapStats } from '../drive/folder-tree';
 import { listSubtreeFiles } from '../drive/subtree';
 import { traverseFolder } from '../drive/traversal';
@@ -22,20 +22,18 @@ export async function gatherFilesAuto(
   newestFirst: boolean,
 ): Promise<TraversedFile[]> {
   const probe = await probeFolder(folderId);
-  if (probe.isSharedDriveRoot && probe.driveId) {
-    log(`  Folder type: shared drive root (driveId=${probe.driveId})`);
-    log(`  Using FLAT list (orderBy=createdTime ${newestFirst ? 'desc' : 'asc'})…`);
-    return listSharedDriveFiles(probe.driveId, {
-      orderBy: newestFirst ? 'createdTime desc' : 'createdTime asc',
-    });
-  }
-  log(`  Folder type: folder inside drive (driveId=${probe.driveId ?? 'My Drive'})`);
+  logFolderType(probe);
   if (probe.driveId) {
-    // A folder inside a shared drive: list the drive flat and cut this
-    // folder's subtree out, instead of one files.list per folder. Paths
-    // match the recursive walk's. A refused drive listing (the bot can hold
-    // a folder share without drive membership) falls back to the walk.
-    log('  Using FLAT list of the drive, cut to this folder…');
+    // In a shared drive: list the drive flat and cut this folder's subtree
+    // out (the whole drive when the folder is its root), instead of one
+    // files.list per folder. Paths match the recursive walk's. A refused
+    // drive listing (the bot can hold a folder share without drive
+    // membership) falls back to the walk; the drive root has no other path.
+    log(
+      probe.isSharedDriveRoot
+        ? '  Using FLAT list of the drive…'
+        : '  Using FLAT list of the drive, cut to this folder…',
+    );
     try {
       const { files, depthCapHits, stats } = await listSubtreeFiles(folderId, label, probe.driveId);
       log(
@@ -45,7 +43,7 @@ export async function gatherFilesAuto(
         log(`  ⚠ ${depthCapHits} subfolder(s) past depth cap — files beneath NOT listed`);
       return sortByCreatedTime(files, newestFirst);
     } catch (err) {
-      if (!isListingUnavailableError(err)) throw err;
+      if (probe.isSharedDriveRoot || !isListingUnavailableError(err)) throw err;
       log(
         `  ⚠ flat listing unavailable (${listingFailureCause(err)}) — falling back to the recursive walk`,
       );
@@ -115,10 +113,10 @@ export async function gatherFilesRecursive(
 const WALK_PAGE_FILES = LIST_PAGE_SIZE;
 
 /**
- * gatherFilesAuto, one page at a time: a shared-drive root is listed flat; a
- * folder inside a shared drive gets the drive's folder map first, then the
- * drive's file pages cut to its subtree; a My Drive folder, or a refused
- * drive listing, is walked. A refusal after the first page has been yielded
+ * gatherFilesAuto, one page at a time: a folder in a shared drive (its root
+ * included) gets the drive's folder map first, then the drive's file pages
+ * cut to its subtree; a My Drive folder, or a refused listing of a folder
+ * inside a drive, is walked. A refusal after the first page has been yielded
  * is rethrown, not walked: the caller has already used those pages.
  */
 export async function* gatherFilePagesAuto(
@@ -126,15 +124,13 @@ export async function* gatherFilePagesAuto(
   label: string,
 ): AsyncGenerator<TraversedFile[]> {
   const probe = await probeFolder(folderId);
-  if (probe.isSharedDriveRoot && probe.driveId) {
-    log(`  Folder type: shared drive root (driveId=${probe.driveId})`);
-    log('  Using FLAT list, page by page (orderBy=createdTime asc)…');
-    yield* listSharedDriveFilePages(probe.driveId, { orderBy: 'createdTime asc' });
-    return;
-  }
-  log(`  Folder type: folder inside drive (driveId=${probe.driveId ?? 'My Drive'})`);
+  logFolderType(probe);
   if (probe.driveId) {
-    log('  Using FLAT list of the drive, cut to this folder, page by page…');
+    log(
+      probe.isSharedDriveRoot
+        ? '  Using FLAT list of the drive, page by page…'
+        : '  Using FLAT list of the drive, cut to this folder, page by page…',
+    );
     let yielded = false;
     let stats: ParentMapStats | null = null;
     try {
@@ -156,7 +152,7 @@ export async function* gatherFilePagesAuto(
       }
       return;
     } catch (err) {
-      if (yielded || !isListingUnavailableError(err)) throw err;
+      if (yielded || probe.isSharedDriveRoot || !isListingUnavailableError(err)) throw err;
       log(
         `  ⚠ flat listing unavailable (${listingFailureCause(err)}) — falling back to the recursive walk`,
       );
@@ -193,6 +189,14 @@ async function* gatherFilePagesRecursive(
   if (subfolderErrors > 0) log(`  ⚠ ${subfolderErrors} subfolder(s) unreadable (skipped)`);
   if (depthCapHits > 0)
     log(`  ⚠ ${depthCapHits} subfolder(s) past depth cap — files beneath NOT listed`);
+}
+
+function logFolderType(probe: SharedDriveProbe): void {
+  log(
+    probe.isSharedDriveRoot
+      ? `  Folder type: shared drive root (driveId=${probe.driveId})`
+      : `  Folder type: folder inside drive (driveId=${probe.driveId ?? 'My Drive'})`,
+  );
 }
 
 /** In place, by createdTime (missing = epoch); stable, so ties keep listing order. */

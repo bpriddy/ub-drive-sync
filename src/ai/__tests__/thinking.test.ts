@@ -56,7 +56,6 @@ describe('thinkingLevelFor', () => {
       ['backfill.status-synthesis-v1', 'synthesis'],
       ['campaign_merge.status-synthesis-v1', 'campaign_merge'],
       ['campaign_cluster_detection.v1', 'cluster'],
-      ['drive.asset_folder.v1', 'asset_folder'],
       ['drive.piece_derive.v1', 'piece_derive'],
       ['drive.field_heal.v1', 'heal'],
       ['drive.new_entity_extraction.v1', 'discover'],

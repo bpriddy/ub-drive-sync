@@ -32,7 +32,6 @@ const CALL_TYPES: ReadonlyArray<readonly [prefix: string, callType: string]> = [
   ['backfill.status-synthesis', 'synthesis'],
   ['campaign_merge.', 'campaign_merge'],
   ['campaign_cluster_detection.', 'cluster'],
-  ['drive.asset_folder.', 'asset_folder'],
   ['drive.piece_derive.', 'piece_derive'],
   ['drive.field_heal.', 'heal'],
   ['drive.new_entity_extraction.', 'discover'],

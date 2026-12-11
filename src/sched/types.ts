@@ -65,7 +65,7 @@ export interface DayHandle {
   readonly files: ReadonlyArray<FileProfile>;
   /** Read file `i` and accept its outcome (outcomes are applied in file order). */
   readFile(i: number): Promise<void>;
-  /** After every file is read: the asset pass, stage 3, the gates, drain and the run row. */
+  /** After every file is read: stage 3, the gates, drain and the run row. */
   merge(): Promise<void>;
 }
 

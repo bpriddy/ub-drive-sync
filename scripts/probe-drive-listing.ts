@@ -112,9 +112,9 @@ async function measure(accountId: string, probeOnly: boolean): Promise<void> {
     const flat = await listAllFoldersInDrive(probe.driveId, { onPage: () => folderPages++ });
     const sweepMs = performance.now() - sweepStarted;
     const tree = buildTreeFromFlat(rootId, 'root', flat);
-    // …then the file discovery a root inside a drive runs at bootstrap, and
-    // the catch-up runs for any drive root; it re-lists the folders first.
-    // (A drive-root bootstrap still uses listSharedDriveFiles: same pages.)
+    // …then the file discovery the bootstrap and the catch-up run for any
+    // root in a shared drive, the drive root included; it re-lists the
+    // folders first.
     const discoveryStarted = performance.now();
     const { files, stats } = await listSubtreeFiles(rootId, 'root', probe.driveId);
     const discoveryMs = performance.now() - discoveryStarted;

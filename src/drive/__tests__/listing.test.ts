@@ -28,7 +28,6 @@ const {
   listAllFoldersInDrive,
   listFolderChildren,
   listingFailureCause,
-  listSharedDriveFiles,
   listSubfolders,
 } = await import('../client');
 const { setLogCapture } = await import('../../scan/output');
@@ -145,9 +144,9 @@ describe('page size', () => {
     await listFolderChildren(ROOT);
     await listSubfolders(ROOT);
     await listAllFoldersInDrive(DRIVE);
-    await listSharedDriveFiles(DRIVE);
+    await listSubtreeFiles(ROOT, LABEL, DRIVE);
     const sizes = listCalls().map((c) => c.params['pageSize']);
-    expect(sizes).toHaveLength(4);
+    expect(sizes).toHaveLength(5);
     expect(new Set(sizes)).toEqual(new Set([1000]));
   });
 });
@@ -397,16 +396,31 @@ describe('gatherFilesAuto', () => {
     // Tie order is listing order on each path; it may differ between them.
   });
 
-  it('the drive root keeps its flat list with path = name', async () => {
+  it('the drive root is its own subtree: the walk’s files, with breadcrumb paths (#140)', async () => {
+    asMyDrive(clientTree());
+    const walked = await gatherFilesRecursive(DRIVE, 'Drive', false);
     asSharedDrive(clientTree());
     const files = await gatherFilesAuto(DRIVE, 'Drive', false);
+    expect(files.map(strip)).toEqual(walked.map(strip));
     const brief = files.find((f) => f.id === 'f-brief');
-    expect(brief?.path).toBe('brief.pdf');
-    // Every listing maps the content markers Drive returns (contentMarkers),
-    // not only the flat subtree listing; which fields are requested follows
-    // SKIP_UNCHANGED_CONTENT (fileFields). The fake returns them regardless.
+    expect(brief?.path).toBe('Drive / Archive / Client A / 2026 / Launch / brief.pdf');
     expect(brief).toHaveProperty('version', '11');
-    expect(files.map((f) => f.id)).toContain('f-orphan'); // no subtree filter there
+    expect(files.map((f) => f.id)).not.toContain('f-orphan'); // as in the walk
+    expect(logLines).toContain('  Using FLAT list of the drive…');
+  });
+
+  it('newest first on the drive root sorts by createdTime, descending', async () => {
+    asSharedDrive(clientTree());
+    const oldest = await gatherFilesAuto(DRIVE, 'Drive', false);
+    asSharedDrive(clientTree());
+    const newest = await gatherFilesAuto(DRIVE, 'Drive', true);
+    expect(newest.map((f) => f.id)).toEqual(oldest.map((f) => f.id).reverse());
+  });
+
+  it('the drive root has no fallback: a refusal propagates', async () => {
+    const refusal = Object.assign(new Error('not found'), { code: 404 });
+    asSharedDrive(clientTree(), { refuseDriveListing: refusal });
+    await expect(gatherFilesAuto(DRIVE, 'Drive', false)).rejects.toBe(refusal);
   });
 
   it('My Drive roots still walk', async () => {

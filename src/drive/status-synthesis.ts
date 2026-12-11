@@ -75,7 +75,7 @@
 
 import type { AccountCurrentState, CampaignCurrentState } from './schema';
 
-export const STATUS_SYNTHESIS_V1_VERSION = 'status-synthesis-v1';
+export const STATUS_SYNTHESIS_V1_VERSION = 'status-synthesis-v2';
 
 // ── Prompt template ─────────────────────────────────────────────────────────
 
@@ -116,7 +116,7 @@ export interface StatusSynthesisV1Inputs {
   currentSensitiveTransientBullets: string | null;
   /**
    * The current scan day in YYYY-MM-DD form. Used by the LLM to compute
-   * default `[expires: ...]` markers (scan day + 14 days unless the
+   * default `[expires: ...]` markers (scan day + 90 days unless the
    * source specifies a date).
    */
   scanDay: string;
@@ -175,7 +175,7 @@ its own bullet; lists grow as scans contribute.
 
 The tier of a bullet is determined by what THE BULLET reveals to a reader, not the lineage of its source. Higher urgency, broader operational concern, or strong project risk does NOT make a bullet sensitive — those signals belong in general so the team can operate on them.
 
-SENSITIVE = the bullet exposes one of the following SPECIFIC categories. Each is narrow on purpose.
+SENSITIVE = the bullet exposes one of the following SPECIFIC categories (numbered 1–8). Each is narrow on purpose.
 
   1. SPECIFIC DOLLAR FIGURES — contracts, fees, waivers, write-offs, budget overruns or underruns with a specific number attached. "We're $200K over budget" is sensitive. "We're tracking budget tightly" is general.
 
@@ -187,9 +187,11 @@ SENSITIVE = the bullet exposes one of the following SPECIFIC categories. Each is
 
   5. EMBARGOED CLIENT MOVES — not-yet-announced launches, acquisitions, leadership transitions, agency reviews. "Client is in agency review, undisclosed" is sensitive. "Client expects formal review cycles" is general.
 
-  6. PERSONAL FINANCIAL / COMPENSATION — comp, equity, ratios, personal financial info about named individuals.
+  6. SALARY / COMPENSATION — salaries, bonuses, rates, equity or personal financial info, whether about named individuals or about roles ("the ACD role is budgeted at $140K").
 
   7. CONFIDENTIAL BUSINESS REASONING BEHIND DECISIONS — timeline tied to M&A close, securities filings, executive transitions. "Launch is timed to the Q2 board meeting" is sensitive ONLY if the board meeting is confidential / undisclosed. "Launch is timed for NFL Week 1" is general.
+
+  8. NEGATIVE EMPLOYEE FEEDBACK — critical feedback from or about employees, named or not: survey verbatims, exit interviews, 360 or performance reviews, complaints about managers or culture. "Exit interviews cite burnout under the current ECD" is sensitive. An aggregate score with no criticism attached ("the team's engagement score was 60% in September") is general.
 
 GENERAL = everything else. Project risks at the team level. Urgency signals. Team capacity / workload observations not naming specific people. Decisions about how to handle the work. Brand voice, positioning, deliverables. Role assignments. Lessons learned. Process notes. Account / team structure. Industry posture. Market signals.
 
@@ -207,7 +209,7 @@ SENSITIVE anchor cases (DO route to sensitive):
   - "Client is in undisclosed agency review process" — embargoed move
   - "Launch is tied to the confidential June M&A close" — confidential business reasoning
 
-ASYMMETRIC TOLERANCE: when uncertain whether a bullet is sensitive, default to GENERAL. The cost of over-gating operational signals (team loses visibility into project risks, capacity concerns, timeline pressure) is real and immediate. Sensitive is for SPECIFIC items in the seven categories above — narrow on purpose. If you can't point to which numbered category a bullet matches, it belongs in general.
+ASYMMETRIC TOLERANCE: when uncertain whether a bullet is sensitive, default to GENERAL. The cost of over-gating operational signals (team loses visibility into project risks, capacity concerns, timeline pressure) is real and immediate. Sensitive is for SPECIFIC items in the eight categories above — narrow on purpose. If you can't point to which numbered category a bullet matches, it belongs in general.
 
 DERIVATIVE rule: when a bullet IS sensitive (passes the test above), also produce a GENERAL bullet capturing the safe-to-share lesson — only if a useful general lesson exists. Examples:
 
@@ -224,11 +226,11 @@ If no useful general derivative exists, emit only the sensitive bullet.
 
 # Durability model (D23)
 
-TRANSIENT = the bullet describes a TASK in progress, a CALENDAR-BOUND event, OR a claim whose truth depends on the campaign being IN-MARKET or a SEASON being CURRENT. Examples that anchor the right answer:
+TRANSIENT = the bullet describes a TASK in progress, a PLAN not yet carried out, a CALENDAR-BOUND event, OR a claim whose truth depends on the campaign being IN-MARKET or a SEASON being CURRENT. Examples that anchor the right answer:
 
-  - "Kat is polishing the 'fun fact' element in Figma" — task in progress. TRANSIENT. Default expires: scan day + 14d.
+  - "Kat is polishing the 'fun fact' element in Figma" — task in progress. TRANSIENT. Default expires: scan day + 90d.
   - "Brief due to client by July 15" — explicit deadline. TRANSIENT. Expires: 2025-07-22 (deadline + 7d buffer).
-  - "Awaiting client signoff on creative direction" — pending decision. TRANSIENT. Default 14d.
+  - "Awaiting client signoff on creative direction" — pending decision. TRANSIENT. Default 90d.
   - "Photoshoot scheduled for August 12" — bounded event. TRANSIENT. Expires: 2025-08-19.
 
 Two additional TRANSIENT categories that LOOK durable but aren't — the failure mode is treating these as facts and letting them go stale in Context after the season ends or the campaign exits market:
@@ -237,7 +239,7 @@ Two additional TRANSIENT categories that LOOK durable but aren't — the failure
     - "Fall Equinox campaign is led by hero broadcast spot 'Coach Em Up :30'" — campaign-active state in a seasonal window. TRANSIENT. Expires: end of Fall (Nov 30) in scan day's year.
     - "Q3 primary cut is the :30; supplementary :15s rolling on social" — quarter-bound in-market state. TRANSIENT. Expires: Sep 30.
     - "Holiday creative running on YouTube preroll + CTV" — in-market schedule. TRANSIENT. Expires: Jan 31 of the following year.
-    Default expiration when no seasonal/quarterly signal AND no entity ends_at is visible: scan day + 84d (12 weeks, typical in-market window). If the entity's at-a-glance shows ends_at, USE THAT DATE — it's the campaign's actual end and beats the heuristic.
+    Default expiration when no seasonal/quarterly signal AND no entity ends_at is visible: scan day + 90d. If the entity's at-a-glance shows ends_at, USE THAT DATE — it's the campaign's actual end and beats the heuristic.
 
   - SEASONAL SCOPE: any statement bound to a named season or run window — Fall / Spring / Summer / Winter / Holiday / Back-to-School / Q1-Q4. Anchor expiration to end-of-season relative to scan day's year. If scan day has already passed that anchor, use the next year's.
       Winter / Q1            → Mar 31
@@ -246,6 +248,8 @@ Two additional TRANSIENT categories that LOOK durable but aren't — the failure
       Fall / Q4              → Nov 30
       Holiday                → Jan 31 (following year)
       Back-to-School         → Sep 30
+
+  - PLANS: anything being planned, considered, explored, workshopped or proposed for later, and not yet carried out or decided — "Chevy is planning a 'Will it Fit?' site experience for 2025", "the team is workshopping a Super Bowl social series", "GM is exploring a coastal EV push". It is true only until it happens or is dropped: if it happens, a later document records it as a lasting fact. TRANSIENT. Expires at the end of the period or on the date of the event it names (season table above; a year → Dec 31 of that year); otherwise scan day + 90d.
 
 DURABLE = facts about the engagement that don't expire and survive campaigns coming and going. Roles, collaborations, positioning, brand traits, decisions that have been made (not pending). The carve-out matters because collaboration / role assignments LOOK like they could be transient but aren't — they describe HOW the work is structured, which persists. Anchor cases:
 
@@ -257,7 +261,7 @@ DURABLE = facts about the engagement that don't expire and survive campaigns com
 
 The test: "Does the truth of this claim require the campaign to be IN-MARKET, or a SEASON to be CURRENT, or a TASK to be in progress?" → transient. Is it a structural fact (role / collaboration / preference / positioning) that survives campaigns coming and going? → durable.
 
-DEFAULT EXPIRATION (when no explicit date in source AND no seasonal/quarterly anchor applies): scan day + 14 days for tactical tasks; scan day + 84 days (12 weeks) for campaign-active claims with no end signal. The current scan day is {{scan_day}}. If the source explicitly states a date or range, use that (plus a 7-day buffer for deadlines, to keep them visible during their own week). If the entity's at-a-glance shows ends_at, prefer that over heuristic defaults.
+DEFAULT EXPIRATION (when no explicit date in source AND no seasonal/quarterly anchor applies): scan day + 90 days, for tasks, plans and campaign-active claims alike. The current scan day is {{scan_day}}. If the source explicitly states a date or range, use that (plus a 7-day buffer for deadlines, to keep them visible during their own week). If the entity's at-a-glance shows ends_at, prefer that over heuristic defaults.
 
 EXPIRES FORMAT: every transient bullet ends with "[expires: YYYY-MM-DD]" immediately before any "[src: ...]" citation. Example:
   - "Kat polishing the 'fun fact' element in Figma [expires: 2026-06-11] [src: 1abc]"
@@ -275,8 +279,12 @@ Each NEW APPROVED BULLET item carries an optional \`sensitive\` field:
 
 Apply these to EACH tier independently (general bullets merge with prior general; sensitive merge with prior sensitive). Cross-tier supersession does not exist — the raw sensitive and the general derivative are parallel by design.
 
-  A. DEDUPLICATE — drop a new bullet when it asserts the same fact as a prior bullet at the same tier. Keep one version (prefer the prior wording if serviceable).
-  B. SUPERSESSION WITH PRESERVATION — when a new bullet contradicts a prior bullet at the same tier, KEEP both: the prior rewritten to past-tense / date-bounded form, the new as-is. Multiple supersessions chain.
+Apply them in this order for each new bullet: A, then B, then D, then C.
+
+  A. DEDUPLICATE — drop a new bullet when it asserts the same fact as a prior bullet at the same tier. Keep the prior wording, and add the new bullet's sources to the prior bullet's [src: ...] list.
+  B. SUPERSESSION WITH PRESERVATION — when a new bullet changes, updates or contradicts a prior bullet at the same tier, KEEP both: the prior rewritten to past-tense / date-bounded form with its [src: ...] list exactly as it was (do NOT add the new bullet's ids to it), the new as-is with its own sources. Multiple supersessions chain. Check B BEFORE D: a fact that changes what a prior bullet says is never merged into it — the record must never hold two conflicting statements of the same thing as current.
+  D. ADDITIVE MERGE — when a new bullet is about the SAME SUBJECT as a prior bullet and only ADDS a detail to it (another campaign that ran the tagline, another weight of the typeface, another market the program reached, another responsibility of the same person), and changes nothing the prior bullet says: keep the prior bullet's text EXACTLY as written, character for character, append the new detail to its end, and add the new bullet's sources to its [src: ...] list. A merge stays within one section: a plan never merges into a durable bullet, nor a durable fact into a transient one. Any kind of fact qualifies — people, processes, events, campaigns, brand assets. Never reword, shorten or summarize the prior text, and never drop a detail for seeming minor: "the tagline also appears in the Silverado HD :30 script" is kept, because readers count those. If the detail cannot be appended without rewording the prior text, use C instead.
+     DATED VERSIONS — a statement tied to a dated document ("the SUV positioning in the SUV Creative Brief (2025-01-07) was 'Body of an SUV, Soul of a Truck'") does not contradict a later dated statement on the same subject ("SUV Positioning R2 (2025-01-15) proposed 'Truck Swagger with SUV Scale'"): both stay true. Collect them on one bullet with D, oldest first by document date, so the last one is the latest; a version from an older document than the ones already there goes in at its date's place, and the text of the versions already there stays exactly as written. B still governs statements without a dated source.
   C. APPEND — otherwise add to the list.
 
 # Hard rules
@@ -292,8 +300,8 @@ Apply these to EACH tier independently (general bullets merge with prior general
      <transient sensitive bullets with [expires: YYYY-MM-DD] markers>
    If a section has zero bullets, leave it empty (the delimiter line is still present). All four delimiters MUST appear, even if some sections are empty.
 2. Do NOT include any other headers ("## Context", "## Transient", "## At a glance", "edited_at", entity name, titles).
-3. Preserve source citations. Every bullet retains its "[src: <fileId>]" citation. Transient bullets carry BOTH "[expires: ...]" AND "[src: ...]". When a superseded bullet is rewritten to past-tense, keep its original [src: ...].
-4. Do NOT invent facts not present in the inputs. Do NOT consolidate multiple bullets into one summary bullet. Do NOT add interpretation or narrative connective tissue.
+3. Preserve source citations. Every bullet ends with ONE citation list, "[src: <fileId>, <fileId>, ...]", holding every source file that contributed to it — a new bullet's ids come from its source_file_ids. Copy each id exactly as it appears in the inputs. Transient bullets carry BOTH "[expires: ...]" AND "[src: ...]". When a superseded bullet is rewritten to past-tense, keep its original [src: ...] list exactly, even when the new bullet supplied its end date.
+4. Do NOT invent facts not present in the inputs. Do NOT consolidate multiple bullets into one summary bullet — D's appended details are the one exception, and they never reword the prior text. Do NOT add interpretation or narrative connective tissue.
 5. Do NOT restate, paraphrase, or reference the at-a-glance bullets in ANY section.
 6. APPROVED FIELD CHANGES are reasoning context — you do not emit bullets FOR them.
 7. Preserve insertion order roughly within each section: prior bullets first (with any rewrites in place), then any newly-appended bullets.
@@ -332,12 +340,11 @@ PRIOR SENSITIVE CONTEXT (existing durable bullets from status_sensitive_markdown
 PRIOR SENSITIVE TRANSIENT (existing transient bullets from status_sensitive_markdown, already pruned):
 {{current_sensitive_transient_bullets}}
 
-# Now output ALL FOUR merged bullet sections using the delimiters. Each line "- <bullet text> [src: <fileId>]" (transient bullets also carry [expires: YYYY-MM-DD]). No code fences, no preamble, no trailing commentary.
+# Now output ALL FOUR merged bullet sections using the delimiters. Each line "- <bullet text> [src: <fileId>, ...]" (transient bullets also carry [expires: YYYY-MM-DD]). No code fences, no preamble, no trailing commentary.
 `;
 
 export function renderStatusSynthesisV1Prompt(inputs: StatusSynthesisV1Inputs): string {
-  return TEMPLATE
-    .replace(/{{entity_type}}/g, inputs.entityType)
+  return TEMPLATE.replace(/{{entity_type}}/g, inputs.entityType)
     .replace(/{{entity_name}}/g, inputs.entityName)
     .replace(/{{parent_context}}/g, inputs.parentContext ?? '(none)')
     .replace(/{{scan_day}}/g, inputs.scanDay)
@@ -346,7 +353,8 @@ export function renderStatusSynthesisV1Prompt(inputs: StatusSynthesisV1Inputs): 
     .replace(/{{approved_additional_updates_json}}/g, inputs.approvedAdditionalUpdatesJson)
     .replace(
       /{{current_context_bullets}}/g,
-      inputs.currentContextBullets ?? '(null — first creation, emit the new approved general bullets as-is)',
+      inputs.currentContextBullets ??
+        '(null — first creation, emit the new approved general bullets as-is)',
     )
     .replace(
       /{{current_sensitive_bullets}}/g,
@@ -623,7 +631,8 @@ export function parseQuadContextOutput(raw: string): {
   // leading/trailing whitespace) — so content bullets that happen to
   // mention "=== GENERAL_TRANSIENT ===" as inline text aren't mistaken
   // for delimiters.
-  const DELIM_RE = /^\s*===\s*(GENERAL_CONTEXT|GENERAL_TRANSIENT|SENSITIVE_CONTEXT|SENSITIVE_TRANSIENT)\s*===\s*$/;
+  const DELIM_RE =
+    /^\s*===\s*(GENERAL_CONTEXT|GENERAL_TRANSIENT|SENSITIVE_CONTEXT|SENSITIVE_TRANSIENT)\s*===\s*$/;
   const lines = s.split(/\r?\n/);
   const anyMarker = lines.some((line) => DELIM_RE.test(line));
   if (!anyMarker) {

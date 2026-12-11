@@ -66,13 +66,12 @@ export interface EntityCtx {
 /**
  * Where a NON-interpreted observation came from. An observation without an
  * origin came from the per-file interpret path (a file whose content was
- * extracted and read). The others are synthetic, from names and metadata:
- *   - 'asset_folder' — the binaries-only folder pass (folder path + file names)
- *   - 'restricted'   — a first sighting of a file the bot can't read
- * Only interpreted-file evidence can create a NEW campaign (owner ruling,
+ * extracted and read). The synthetic one, 'restricted', is a first sighting
+ * of a file the bot can't read (its name and path only). Only
+ * interpreted-file evidence can create a NEW campaign (owner ruling,
  * 2026-12-09): see the creation gate in processBatch.
  */
-export type SyntheticObservationOrigin = 'asset_folder' | 'restricted';
+export type SyntheticObservationOrigin = 'restricted';
 
 export interface CampaignBucket {
   campaignName: string;
@@ -183,9 +182,9 @@ export interface BatchOutcome {
   filesSkipped: number;
   filesErrored: number;
   /**
-   * Of filesErrored (plus stage-2 asset-folder calls), the failures of a
-   * transient class — rate limit, 408/5xx, timeout, dropped connection —
-   * after the call's own retries were spent. Their observations are lost
+   * Of filesErrored, the failures of a transient class — rate limit,
+   * 408/5xx, timeout, dropped connection — after the call's own retries
+   * were spent. Their observations are lost
    * from THIS batch but a re-run would very likely recover them, so the
    * forward driver holds the cursor on them. Permanent failures (corrupt
    * file, permission, malformed model output) stay counted-and-dropped:

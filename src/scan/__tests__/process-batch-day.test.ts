@@ -23,7 +23,6 @@ const m = vi.hoisted(() => ({
   restrictedCreate: vi.fn(),
   extractIdeaCandidates: vi.fn(),
   mergeIdeaCandidates: vi.fn(),
-  interpretAssetFolder: vi.fn(),
   runDistillation: vi.fn(),
   persistTarget: vi.fn(),
   proposeTarget: vi.fn(),
@@ -61,7 +60,6 @@ vi.mock('../../drive/idea-scan', async (importActual) => ({
   extractIdeaCandidates: m.extractIdeaCandidates,
   mergeIdeaCandidates: m.mergeIdeaCandidates,
 }));
-vi.mock('../../drive/asset-folder', () => ({ interpretAssetFolder: m.interpretAssetFolder }));
 vi.mock('../../ai', async (importActual) => ({
   ...(await importActual<typeof import('../../ai')>()),
   defaultLlm: { complete: m.llmComplete },
@@ -261,10 +259,6 @@ beforeEach(() => {
       ctx.stats.ideasCreated++;
     },
   );
-  m.interpretAssetFolder.mockImplementation(async ({ folderPath }: { folderPath: string }) => ({
-    observations: [{ text: `${folderPath} holds brand assets`, reasoning: 'names', confidence: 1 }],
-    driver: 'mock',
-  }));
   m.runDistillation.mockResolvedValue({ field_changes: [], notes: [], driver: 'mock' });
   m.persistTarget.mockImplementation(async ({ target }: { target: { entityName: string } }) => {
     m.events.push(`persist ${target.entityName}`);
