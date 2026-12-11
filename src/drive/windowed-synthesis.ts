@@ -57,6 +57,15 @@ export interface WindowedSynthesisArgs {
   /** One LLM call; `kind` names the call for its tag. */
   complete: (prompt: string, kind: 'full' | 'window') => Promise<string>;
   log?: (line: string) => void;
+  /** Window size override, for comparisons and tests; WINDOW_CHARS otherwise. */
+  windowChars?: number;
+  /**
+   * Show each window call the whole write-up, read-only, so a bullet goes to
+   * the window holding its best match rather than the first related one.
+   * The limit is on the answer, not the input: each call still answers one
+   * window. Default true.
+   */
+  showWholeDoc?: boolean;
 }
 
 export interface WindowedSynthesisReport {
@@ -93,7 +102,7 @@ export async function synthesizeWindowed(
   if (batches.length === 0) batches.push([]);
   for (const batch of batches) {
     report.batches++;
-    if (docChars(doc) <= WINDOW_CHARS) {
+    if (docChars(doc) <= (args.windowChars ?? WINDOW_CHARS)) {
       const text = await args.complete(fullPrompt(args.base, doc, batch), 'full');
       report.calls++;
       doc = toSections(parseQuadContextOutput(text));
@@ -119,9 +128,12 @@ async function windowPass(
   batch: ReadonlyArray<NewBullet & { sensitive?: boolean | null }>,
   report: WindowedSynthesisReport,
 ): Promise<Record<SectionKey, string[]>> {
-  const windows = cutWindows(doc);
+  // A new bullet that restates a bullet word for word is rule A, done in
+  // code: its sources join that bullet's, wherever the bullet sits.
+  const remaining = foldRestatements(doc, batch);
+  const windows = cutWindows(doc, args.windowChars);
   report.maxWindows = Math.max(report.maxWindows, windows.length);
-  const pending = new Map(batch.map((b, i) => [`n${i + 1}`, b]));
+  const pending = new Map(remaining.map((b, i) => [`n${i + 1}`, b]));
   const next: Record<SectionKey, string[]> = {
     generalContext: [],
     generalTransient: [],
@@ -134,7 +146,14 @@ async function windowPass(
       for (const b of window) next[b.section].push(b.line);
       continue;
     }
-    const prompt = renderWindowPrompt(args.base, window, pending, i + 1, windows.length);
+    const prompt = renderWindowPrompt(
+      args.base,
+      window,
+      pending,
+      i + 1,
+      windows.length,
+      args.showWholeDoc === false ? null : windows,
+    );
     const text = await args.complete(prompt, 'window');
     report.calls++;
     const checked = checkWindow(window, text, new Set(pending.keys()));
@@ -172,13 +191,16 @@ async function windowPass(
 }
 
 /** Consecutive bullets, section by section, up to WINDOW_CHARS each. */
-export function cutWindows(doc: Record<SectionKey, string[]>): WindowBullet[][] {
+export function cutWindows(
+  doc: Record<SectionKey, string[]>,
+  windowChars = WINDOW_CHARS,
+): WindowBullet[][] {
   const windows: WindowBullet[][] = [];
   let cur: WindowBullet[] = [];
   let chars = 0;
   for (const section of SECTION_KEYS) {
     for (const line of doc[section]) {
-      if (cur.length > 0 && chars + line.length + 1 > WINDOW_CHARS) {
+      if (cur.length > 0 && chars + line.length + 1 > windowChars) {
         windows.push(cur);
         cur = [];
         chars = 0;
@@ -281,8 +303,27 @@ export function renderWindowPrompt(
   pending: ReadonlyMap<string, NewBullet & { sensitive?: boolean | null }>,
   index: number,
   total: number,
+  allWindows: ReadonlyArray<ReadonlyArray<WindowBullet>> | null = null,
 ): string {
   const sections = windowSections(window);
+  const whole = allWindows
+    ? `
+THE WHOLE SNAPSHOT (read-only, for matching — every window, with this one marked):
+${allWindows
+  .map(
+    (w, i) =>
+      `--- window ${i + 1}${i + 1 === index ? ' (THIS WINDOW)' : ''} ---\n${w.map((b) => b.line).join('\n')}`,
+  )
+  .join('\n')}
+`
+    : '';
+  const placement = allWindows
+    ? `Each NEW BULLET has an "id". The whole snapshot is shown read-only below so you can find each new bullet's BEST match: the prior bullet that states the same fact, or failing that the one it most directly updates or adds to. Apply a new bullet here only when its best match is a bullet IN THIS WINDOW:
+  - Best match here (rule A, B or D applies to it): apply that rule here, and list its id under APPLIED. A sensitive bullet applied here also gets its general derivative here, if one is useful.
+  - Best match in another window, or no match anywhere: do NOT emit it and do NOT list it. It is handled there, or added at the end.`
+    : `Each NEW BULLET has an "id". For each one, decide whether it is about the same subject as a PRIOR bullet IN THIS WINDOW:
+  - It is (rule A, B or D applies to a bullet here): apply that rule here, and list its id under APPLIED. A sensitive bullet applied here also gets its general derivative here, if one is useful.
+  - It is not: do NOT emit it and do NOT list it. It is handled later.`;
   const body = (k: SectionKey) =>
     sections[k].length > 0 ? sections[k].join('\n') : '(none in this window)';
   const bullets = [...pending.entries()].map(([id, b]) => ({ id, ...b }));
@@ -294,9 +335,7 @@ ${synthesisRules(base)}
 
 # This window
 
-Each NEW BULLET has an "id". For each one, decide whether it is about the same subject as a PRIOR bullet IN THIS WINDOW:
-  - It is (rule A, B or D applies to a bullet here): apply that rule here, and list its id under APPLIED. A sensitive bullet applied here also gets its general derivative here, if one is useful.
-  - It is not: do NOT emit it and do NOT list it. It is handled later.
+${placement}
 Rule C (append) never applies in a window.
 
 # Hard rules
@@ -335,6 +374,7 @@ NEW BULLETS (still to place; each with an id and an optional sensitive flag — 
 ${JSON.stringify(bullets, null, 2)}
 \`\`\`
 
+${whole}
 THIS WINDOW — PRIOR GENERAL CONTEXT:
 ${body('generalContext')}
 
@@ -352,6 +392,42 @@ ${body('sensitiveTransient')}
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * Fold word-for-word restatements into the bullet they restate (adding their
+ * sources) and return the bullets left. Only an exact match, so nothing is
+ * judged here.
+ */
+export function foldRestatements<T extends NewBullet>(
+  doc: Record<SectionKey, string[]>,
+  batch: ReadonlyArray<T>,
+): T[] {
+  const where = new Map<string, [SectionKey, number]>();
+  for (const key of SECTION_KEYS)
+    doc[key].forEach((line, i) => {
+      const f = norm(factOf(line));
+      if (f && !where.has(f)) where.set(f, [key, i]);
+    });
+  const left: T[] = [];
+  for (const b of batch) {
+    const at = where.get(norm(b.text.replace(/[.;]+$/, '')));
+    if (!at) {
+      left.push(b);
+      continue;
+    }
+    const [key, i] = at;
+    const line = doc[key][i]!;
+    const ids = sourceIdsOf(line);
+    const added = b.source_file_ids.filter((id) => !ids.includes(id));
+    if (added.length > 0) {
+      const all = [...ids, ...added].join(', ');
+      doc[key][i] = /\[src:[^\]]*\]/.test(line)
+        ? line.replace(/\[src:[^\]]*\]/, `[src: ${all}]`)
+        : `${line} [src: ${all}]`;
+    }
+  }
+  return left;
+}
 
 /** New bullets in batches of at most BATCH_MAX_BULLETS and about BATCH_MAX_CHARS. */
 export function batchesOf<T extends NewBullet>(bullets: ReadonlyArray<T>): T[][] {

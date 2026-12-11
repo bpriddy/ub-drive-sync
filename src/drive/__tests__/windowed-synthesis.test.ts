@@ -4,6 +4,7 @@ import {
   batchesOf,
   checkWindow,
   cutWindows,
+  foldRestatements,
   synthesizeWindowed,
   WINDOW_CHARS,
 } from '../windowed-synthesis';
@@ -174,6 +175,47 @@ describe('checkWindow', () => {
     expect(r?.applied).toEqual(['n1']);
     expect(r?.restored).toEqual(['- B is true. [src: b]']);
     expect(r?.sections.generalContext.at(-1)).toBe('- B is true. [src: b]');
+  });
+});
+
+describe('foldRestatements', () => {
+  it('folds a word-for-word restatement into its bullet and leaves the rest', () => {
+    const doc = {
+      generalContext: ['- Acme runs on Tuesdays. [src: a]'],
+      generalTransient: [],
+      sensitiveContext: [],
+      sensitiveTransient: [],
+    };
+    const left = foldRestatements(doc, [
+      { text: 'acme runs on  Tuesdays', source_file_ids: ['b'] },
+      { text: 'Acme also runs on Fridays.', source_file_ids: ['c'] },
+    ]);
+    expect(doc.generalContext).toEqual(['- Acme runs on Tuesdays. [src: a, b]']);
+    expect(left.map((b) => b.text)).toEqual(['Acme also runs on Fridays.']);
+  });
+});
+
+describe('the window prompt', () => {
+  it('shows the whole write-up read-only, marks this window, and asks for the best match', async () => {
+    const prompts: string[] = [];
+    await synthesizeWindowed({
+      base: BASE,
+      prior: { ...NONE, generalContext: bullets(300).join('\n') },
+      newBullets: [{ text: 'Unrelated.', source_file_ids: ['z'] }],
+      complete: async (prompt, kind) => {
+        prompts.push(prompt);
+        return kind === 'full'
+          ? quad(['- Unrelated. [src: z]'])
+          : quad(windowLines(prompt), '=== APPLIED ===');
+      },
+    });
+    const first = prompts[0]!;
+    expect(first).toContain('THE WHOLE SNAPSHOT (read-only');
+    expect(first).toContain('--- window 1 (THIS WINDOW) ---');
+    expect(first).toContain('--- window 2 ---');
+    expect(first).toContain('BEST match');
+    expect(first).toContain('# Sensitivity model');
+    expect(first).not.toContain('# Hard rules\n\n1. Output ALL FOUR');
   });
 });
 
