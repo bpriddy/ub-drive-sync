@@ -43,6 +43,8 @@ import {
   STATUS_SYNTHESIS_V1_VERSION,
 } from '../drive/status-synthesis';
 import { checkSynthesisOutput } from '../drive/synthesis-checks';
+import { pruneExpiredContextBullets, stampSeen } from '../drive/lifespan';
+import { runAccountPeople } from '../drive/account-people';
 import type { Attributor, EntityAttribution } from '../drive/structure';
 import {
   createIdeaScanContext,
@@ -1747,8 +1749,36 @@ export async function openDayBatch(
             editedAt,
           );
 
-          const priorGeneralContext = extractContextSection(target.priorStatusMarkdown ?? '');
-          const priorSensitiveContext = extractContextSection(target.priorSensitiveMarkdown ?? '');
+          // ub-drive-sync#149: an account's Context bullets leave once their
+          // lifespan is over, on the scan day like Transient. Campaign and
+          // piece write-ups keep their whole story.
+          const isAccount = target.entityType === 'account';
+          const prunedGeneral = isAccount
+            ? pruneExpiredContextBullets(
+                extractContextSection(target.priorStatusMarkdown ?? ''),
+                editedAt,
+              )
+            : null;
+          const prunedSensitive = isAccount
+            ? pruneExpiredContextBullets(
+                extractContextSection(target.priorSensitiveMarkdown ?? ''),
+                editedAt,
+              )
+            : null;
+          const priorGeneralContext = prunedGeneral
+            ? prunedGeneral.body
+            : extractContextSection(target.priorStatusMarkdown ?? '');
+          const priorSensitiveContext = prunedSensitive
+            ? prunedSensitive.body
+            : extractContextSection(target.priorSensitiveMarkdown ?? '');
+          if (prunedGeneral && prunedSensitive) {
+            const dropped = prunedGeneral.dropped.length + prunedSensitive.dropped.length;
+            const unclassified = prunedGeneral.unclassified + prunedSensitive.unclassified;
+            if (dropped > 0)
+              wlog(`      lifespan: ${dropped} bullet(s) past their lifespan removed`);
+            if (unclassified > 0)
+              wlog(`      ⚠ lifespan: ${unclassified} Context bullet(s) with no class`);
+          }
 
           const renderedPrompt = renderStatusSynthesisV1Prompt({
             entityType: target.entityType,
@@ -1798,6 +1828,21 @@ export async function openDayBatch(
             wlog(`      ⚠ ${checks.unsourced.length} bullet(s) with no source`);
           for (const m of checks.rewordedMerges)
             wlog(`      ⚠ reworded merge: "${m.prior.trim()}" → "${m.merged.trim()}"`);
+          if (isAccount) {
+            const todaysIds = new Set(approvedAdditionalUpdates.flatMap((b) => b.source_file_ids));
+            parsed.generalContext = stampSeen({
+              prior: priorGeneralContext,
+              output: parsed.generalContext,
+              todaysIds,
+              scanDay: editedAt,
+            });
+            parsed.sensitiveContext = stampSeen({
+              prior: priorSensitiveContext,
+              output: parsed.sensitiveContext,
+              todaysIds,
+              scanDay: editedAt,
+            });
+          }
           const bullets = renderAtAGlanceBullets({
             entityType: target.entityType,
             ...(target.entityType === 'account'
@@ -1961,6 +2006,22 @@ export async function openDayBatch(
           : [];
 
       synthesized.push(...pieceResults, ...mainResults);
+
+      // People at the client (ub-drive-sync#149): one call over the day's
+      // observations, after synthesis. Never fails the day.
+      if (applyToDb)
+        await runAccountPeople({
+          db: prisma,
+          llm: defaultLlm,
+          model: DEFAULT_GEMINI_MODEL,
+          accountId: ctx.accountId,
+          accountName: ctx.accountName,
+          scanDay: editedAt,
+          observations: targets.flatMap((t) =>
+            t.observations.map((o) => ({ text: o.observation.text, sourceFileId: o.sourceFileId })),
+          ),
+          log,
+        });
     }
 
     return {
