@@ -66,6 +66,8 @@ export interface SynthesisCheckReport {
 
 const SRC_RE = /\s*\[src:\s*([^\]]*)\]/g;
 const EXPIRES_RE = /\[expires:\s*\d{4}-\d{2}-\d{2}\s*\]/;
+/** Lifespan markers on account Context bullets (lifespan.ts, ub-drive-sync#149). */
+const LIFESPAN_MARKERS_RE = /\s*\[(?:lasts|ends|seen):[^\]]*\]/g;
 const MAX_REPAIR_DISTANCE = 2;
 
 const SECTION_KEYS = [
@@ -253,11 +255,12 @@ export function sourceIdsOf(line: string): string[] {
   return [...line.matchAll(SRC_RE)].flatMap((m) => splitIds(m[1] ?? ''));
 }
 
-/** The bullet's text without its "- ", [src:] and [expires:] markers. */
+/** The bullet's text without its "- ", [src:], [expires:] and lifespan markers. */
 function factOf(line: string): string {
   return line
     .replace(SRC_RE, '')
     .replace(EXPIRES_RE, '')
+    .replace(LIFESPAN_MARKERS_RE, '')
     .replace(/^\s*-\s+/, '')
     .trim();
 }

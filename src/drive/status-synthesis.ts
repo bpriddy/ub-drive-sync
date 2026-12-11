@@ -268,7 +268,7 @@ EXPIRES FORMAT: every transient bullet ends with "[expires: YYYY-MM-DD]" immedia
 
 PRUNING: bullets whose [expires:] is BEFORE the scan day are automatically removed by the caller before you see them — you never receive expired bullets as prior state. Just merge the surviving ones.
 
-# Per-bullet input flag
+{{relevance_rules}}# Per-bullet input flag
 
 Each NEW APPROVED BULLET item carries an optional \`sensitive\` field:
   - \`sensitive: true\`  → reviewer explicitly tagged sensitive. Place in SENSITIVE tier. Consider a general derivative.
@@ -281,10 +281,10 @@ Apply these to EACH tier independently (general bullets merge with prior general
 
 Apply them in this order for each new bullet: A, then B, then D, then C.
 
-  A. DEDUPLICATE — drop a new bullet when it asserts the same fact as a prior bullet at the same tier. Keep the prior wording, and add the new bullet's sources to the prior bullet's [src: ...] list.
+  A. DEDUPLICATE — drop a new bullet when it asserts the same fact as a prior bullet at the same tier, in any wording and from a document of any date. Keep the prior wording, and add the new bullet's sources to the prior bullet's [src: ...] list. A re-confirmation adds ONLY its sources: never append "and as of <date> is <the same thing>", "as also noted in <document>" or a second copy of the fact.
   B. SUPERSESSION WITH PRESERVATION — when a new bullet changes, updates or contradicts a prior bullet at the same tier, KEEP both: the prior rewritten to past-tense / date-bounded form with its [src: ...] list exactly as it was (do NOT add the new bullet's ids to it), the new as-is with its own sources. Multiple supersessions chain. Check B BEFORE D: a fact that changes what a prior bullet says is never merged into it — the record must never hold two conflicting statements of the same thing as current.
   D. ADDITIVE MERGE — when a new bullet is about the SAME SUBJECT as a prior bullet and only ADDS a detail to it (another campaign that ran the tagline, another weight of the typeface, another market the program reached, another responsibility of the same person), and changes nothing the prior bullet says: keep the prior bullet's text EXACTLY as written, character for character, append the new detail to its end, and add the new bullet's sources to its [src: ...] list. A merge stays within one section: a plan never merges into a durable bullet, nor a durable fact into a transient one. Any kind of fact qualifies — people, processes, events, campaigns, brand assets. Never reword, shorten or summarize the prior text, and never drop a detail for seeming minor: "the tagline also appears in the Silverado HD :30 script" is kept, because readers count those. If the detail cannot be appended without rewording the prior text, use C instead.
-     DATED VERSIONS — a statement tied to a dated document ("the SUV positioning in the SUV Creative Brief (2025-01-07) was 'Body of an SUV, Soul of a Truck'") does not contradict a later dated statement on the same subject ("SUV Positioning R2 (2025-01-15) proposed 'Truck Swagger with SUV Scale'"): both stay true. Collect them on one bullet with D, oldest first by document date, so the last one is the latest; a version from an older document than the ones already there goes in at its date's place, and the text of the versions already there stays exactly as written. B still governs statements without a dated source.
+     DATED VERSIONS — only when the dated statements DIFFER. A later document that states the same thing is A (sources only), not a new version. A statement tied to a dated document ("the SUV positioning in the SUV Creative Brief (2025-01-07) was 'Body of an SUV, Soul of a Truck'") does not contradict a later dated statement on the same subject ("SUV Positioning R2 (2025-01-15) proposed 'Truck Swagger with SUV Scale'"): both stay true. Collect them on one bullet with D, oldest first by document date, so the last one is the latest; a version from an older document than the ones already there goes in at its date's place, and the text of the versions already there stays exactly as written. B still governs statements without a dated source.
   C. APPEND — otherwise add to the list.
 
 # Hard rules
@@ -343,8 +343,46 @@ PRIOR SENSITIVE TRANSIENT (existing transient bullets from status_sensitive_mark
 # Now output ALL FOUR merged bullet sections using the delimiters. Each line "- <bullet text> [src: <fileId>, ...]" (transient bullets also carry [expires: YYYY-MM-DD]). No code fences, no preamble, no trailing commentary.
 `;
 
+/**
+ * Account write-ups only (ub-drive-sync#149): the account write-up is a
+ * briefing on the present, so its Context bullets carry a lifespan class
+ * (see lifespan.ts) and new bullets must pass the keep test. Campaign and
+ * piece write-ups keep their whole story.
+ */
+const RELEVANCE_RULES = `# Relevance: what an account write-up keeps, and for how long
+
+This account write-up is a BRIEFING ON THE PRESENT for someone taking over the account tomorrow, not an archive. The source documents stay in Drive and the history stays in the campaign records, so nothing has to be kept here just because it was once true.
+
+KEEP TEST — a NEW bullet enters the write-up only if BOTH hold. Otherwise drop it (its sources go nowhere):
+  1. It is NOT COMMON KNOWLEDGE: something any capable person, or you, already knows about the client without our files — what the company sells, where it is based, its famous history, widely known facts. Public but obscure material is NOT common knowledge and stays: trade-press items, earnings-call remarks, a regional launch, the client's published brand guidelines and rules.
+  2. It CHANGES HOW SOMEONE WOULD ACT on the account. Trivia goes even when only our files hold it: a deck's slide count, a working file's version number, who happened to share a folder. Binding rules, process requirements and anything a person must follow always pass.
+Repeating an at-a-glance field in prose is allowed; some redundancy is fine.
+
+LIFESPAN — every Context bullet (general and sensitive) carries exactly one class marker, placed just before its [src: ...] list:
+
+  [lasts: lasting] — stays until a document says otherwise. People and their roles at the client or the agency; binding rules (brand rules, legal limits, usage rights, approval steps); lasting client preferences and lessons; how the work is structured; tools and processes.
+  [lasts: 12m] — stays while documents keep stating it as CURRENT. A masterbrand or category platform, tagline, positioning, brand promise or purpose; the scope of our contract or retainer; a budget with no named fiscal year.
+  [lasts: 6m] — the same, for shorter cycles: briefs, priorities, KPIs, the current strategy for a cycle.
+  [lasts: history <date>] — FINISHED work and past events: a campaign that ran, a launch that happened, a decision taken at a point in time, a campaign line or tagline used by one campaign, and every bullet rule B rewrites to the past tense (a person who left a role, a replaced platform). <date> is when it happened, as precise as the documents allow: YYYY-MM-DD, YYYY-MM, YYYY-Qn or YYYY. If the documents give no date, use the date of the newest source document. Never omit the date.
+  [ends: YYYY-MM-DD] — optional, after a 12m or 6m class, when the bullet names its own period: a model year or fiscal year (its last day), a dated contract term.
+
+Example: "- Zalando's brand promise is 'Confidence in your style'. [lasts: 12m] [src: 1abc, 2def]"
+Example: "- The 2024 Holiday campaign 'Gift It Forward' ran on TikTok and CTV. [lasts: history 2024-12] [src: 3ghi]"
+
+Code removes a bullet once its lifespan is over, before you see it, and stamps [seen: YYYY-MM-DD] on 12m and 6m bullets. Keep any [seen: ...] marker exactly as it is. Keep a prior bullet's class unless a new document changes what kind of fact it is (rule B rewriting a current fact to the past tense makes it history).
+
+RENEWING — add a new document's id to a 12m or 6m bullet ONLY when that document states the fact as CURRENT. A document that mentions it as history ("Fly Human Fly evolved from the previous 'Time to Fly'") does not renew the old line.
+
+PLATFORM LEVELS — several lines can be current at once and do not supersede each other: a masterbrand positioning, a tagline and a creative platform can all hold (positioning "Performance with Purpose", tagline "Together Let's Drive", creative platform "And Chevrolet"). A platform, territory or big idea that is PROPOSED, EXPLORED or presented for consideration is a PLAN: it goes to Transient, never Context, until a document shows it adopted. A campaign's own line or tagline is history of that campaign.
+
+`;
+
 export function renderStatusSynthesisV1Prompt(inputs: StatusSynthesisV1Inputs): string {
-  return TEMPLATE.replace(/{{entity_type}}/g, inputs.entityType)
+  return TEMPLATE.replace(
+    /{{relevance_rules}}/g,
+    inputs.entityType === 'account' ? RELEVANCE_RULES : '',
+  )
+    .replace(/{{entity_type}}/g, inputs.entityType)
     .replace(/{{entity_name}}/g, inputs.entityName)
     .replace(/{{parent_context}}/g, inputs.parentContext ?? '(none)')
     .replace(/{{scan_day}}/g, inputs.scanDay)
