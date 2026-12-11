@@ -197,10 +197,11 @@ function findRewordedMerges(
   newIds: ReadonlySet<string>,
   report: SynthesisCheckReport,
 ): void {
-  const outFacts = new Set(outLines.map((l) => normalized(factOf(l))));
+  const outFacts = outLines.map((l) => normalized(factOf(l)));
   for (const prior of priorLines) {
     const fact = normalized(factOf(prior));
-    if (outFacts.has(fact)) continue;
+    // Kept as written, or kept and extended (rule D): not reworded.
+    if (outFacts.some((f) => f.includes(fact))) continue;
     const priorIds = sourceIdsOf(prior);
     if (priorIds.length === 0) continue;
     for (const line of outLines) {
